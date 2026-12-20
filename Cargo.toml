@@ -5,16 +5,40 @@ edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/ExaDev/sockbridge"
 description = "Pure-Rust aya eBPF Loopback & AF_UNIX Bridge for Fabric"
+build = "build.rs"
+
+[workspace]
+members = [".", "sockbridge-common", "sockbridge-ebpf"]
+default-members = ["."]
+
+# Only the BPF programs need these; they are built for `bpfel-unknown-none` by `build.rs`.
+[profile.release.package.sockbridge-ebpf]
+debug = 2
+codegen-units = 1
+
+[features]
+# Builds the BPF programs (nightly `rustc`, `rust-src` and `bpf-linker` required) and enables the
+# Linux loader that attaches them.
+ebpf = ["dep:aya", "sockbridge-common/user"]
 
 [dependencies]
-fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "af1390d652f4fe101681308ce40a299c37f44ad9" }
-fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "af1390d652f4fe101681308ce40a299c37f44ad9" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "a0f04a0453dd6a1fa21444075113168cdcf31553" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "a0f04a0453dd6a1fa21444075113168cdcf31553" }
 async-trait = "0.1"
 blake3 = "1.5"
 serde = { version = "1", features = ["derive"] }
+sockbridge-common = { path = "sockbridge-common" }
 thiserror = "2"
+aya = { version = "0.16", optional = true }
+
+[build-dependencies]
+anyhow = "1"
+aya-build = "0.2"
+cargo_metadata = "0.23"
 
 [dev-dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync"] }
 
 [lints.rust]

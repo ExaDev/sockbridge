@@ -1,0 +1,801 @@
+//! Gate M12-1 (`ExaDev/sockbridge#4`) verification suite:
+//! - Cross-OS bind / `-EADDRINUSE` 4-sentinel conflict matrix (model + real `socket2` OS sockets)
+//! - `AF_UNIX` & `waypipe` cross-OS forwarding validation (Linux 108B & macOS 104B limits + live relay)
+//! - Pure-Rust `aya-ebpf` ELF64 structural validation (`sockbridge-ebpf` & `sockbridge-unix-connect`)
+//! - `#[ignore]` live Linux kernel BPF load/attach/`reserve_port` test gated by `FABRIC_LIVE_BPF=1`
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::thread;
+
+use fabric_schema::identity::{EntityId, HostId};
+use fabric_traits::{EndpointTuple, FabricError, LoopbackScope};
+use sockbridge::{
+    BindConflictEnforcer, BindEnforcementMode, FourSocketSentinelBinding, LocalRouteTableSync,
+    SockbridgeController, WaypipeError, WaypipePlan, WaypipeRole,
+};
+use socket2::{Domain, Protocol, Socket, Type};
+
+fn entity(b: u8) -> EntityId {
+    EntityId([b; 32])
+}
+
+fn host(b: u8) -> HostId {
+    HostId([b; 32])
+}
+
+fn bind_tcp_strict(addr: SocketAddr, v6only: Option<bool>) -> std::io::Result<Socket> {
+    let domain = if addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(false)?;
+    sock.set_reuse_port(false)?;
+    if let Some(only_v6) = v6only {
+        sock.set_only_v6(only_v6)?;
+    }
+    sock.bind(&addr.into())?;
+    sock.listen(16)?;
+    Ok(sock)
+}
+
+fn bind_udp_strict(addr: SocketAddr, v6only: Option<bool>) -> std::io::Result<Socket> {
+    let domain = if addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(false)?;
+    sock.set_reuse_port(false)?;
+    if let Some(only_v6) = v6only {
+        sock.set_only_v6(only_v6)?;
+    }
+    sock.bind(&addr.into())?;
+    Ok(sock)
+}
+
+fn ipv6_unavailable(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
+    ) || matches!(err.raw_os_error(), Some(97 | 47 | 99 | 49))
+}
+
+#[test]
+fn gate_m12_four_sentinel_model_conflict_matrix() {
+    assert!(FourSocketSentinelBinding::new(8080, true, false).is_err());
+    assert!(FourSocketSentinelBinding::new(8080, false, true).is_err());
+    assert!(FourSocketSentinelBinding::new(8080, true, true).is_err());
+
+    let sentinel = FourSocketSentinelBinding::new(8080, false, false).unwrap();
+    assert_eq!(
+        sentinel.guarded_addrs(),
+        [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        ]
+    );
+
+    let e1 = entity(0x01);
+    let e2 = entity(0x02);
+    for mode in [
+        BindEnforcementMode::BpfLsmSocketBind,
+        BindEnforcementMode::FourSocketSentinel,
+    ] {
+        let mut enf = BindConflictEnforcer::new(mode);
+        let all4 = [
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), false),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), true),
+            (IpAddr::V4(Ipv4Addr::UNSPECIFIED), false),
+            (IpAddr::V6(Ipv6Addr::UNSPECIFIED), false),
+        ];
+
+        // Dual-stack `::` (v6only=false) blocks every address in the 4-sentinel set.
+        let base = enf
+            .try_bind(
+                e1,
+                EndpointTuple::Ip {
+                    ip: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    port: 0,
+                    protocol: "tcp".into(),
+                    v6only: false,
+                },
+                false,
+                LoopbackScope::MeshShared,
+            )
+            .unwrap();
+        let port = match base {
+            EndpointTuple::Ip { port, .. } => port,
+            _ => unreachable!(),
+        };
+        assert_ne!(port, 0);
+
+        for (ip, v6only) in all4 {
+            let err = enf
+                .try_bind(
+                    e2,
+                    EndpointTuple::Ip {
+                        ip,
+                        port,
+                        protocol: "tcp".into(),
+                        v6only,
+                    },
+                    false,
+                    LoopbackScope::MeshShared,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, FabricError::AddrInUse(_)),
+                "expected AddrInUse for {ip}:{port} (v6only={v6only}) under {mode:?}, got {err:?}"
+            );
+        }
+
+        enf.release_bind(e1, &base);
+
+        // `::` with v6only=true allows independent `0.0.0.0` bind while blocking `::1`.
+        let v6_only = EndpointTuple::Ip {
+            ip: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            port: port + 1,
+            protocol: "tcp".into(),
+            v6only: true,
+        };
+        enf.try_bind(e1, v6_only, false, LoopbackScope::MeshShared)
+            .unwrap();
+        assert!(matches!(
+            enf.try_bind(
+                e2,
+                EndpointTuple::Ip {
+                    ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    port: port + 1,
+                    protocol: "tcp".into(),
+                    v6only: true,
+                },
+                false,
+                LoopbackScope::MeshShared,
+            ),
+            Err(FabricError::AddrInUse(_))
+        ));
+        enf.try_bind(
+            e2,
+            EndpointTuple::Ip {
+                ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                port: port + 1,
+                protocol: "tcp".into(),
+                v6only: false,
+            },
+            false,
+            LoopbackScope::MeshShared,
+        )
+        .unwrap();
+
+        // UDP conflict on `0.0.0.0` blocks `127.0.0.1` on the same port.
+        enf.try_bind(
+            e1,
+            EndpointTuple::Ip {
+                ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                port: port + 2,
+                protocol: "udp".into(),
+                v6only: false,
+            },
+            false,
+            LoopbackScope::MeshShared,
+        )
+        .unwrap();
+        assert!(matches!(
+            enf.try_bind(
+                e2,
+                EndpointTuple::Ip {
+                    ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port: port + 2,
+                    protocol: "udp".into(),
+                    v6only: false,
+                },
+                false,
+                LoopbackScope::MeshShared,
+            ),
+            Err(FabricError::AddrInUse(_))
+        ));
+    }
+}
+
+#[test]
+fn gate_m12_real_os_four_sentinel_tcp_udp_conflict_matrix() {
+    // 1. Ephemeral port=0 on 127.0.0.1 blocks duplicate 127.0.0.1 and 0.0.0.0 binds.
+    let s_v4 = bind_tcp_strict(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), None).unwrap();
+    let p_v4 = s_v4.local_addr().unwrap().as_socket().unwrap().port();
+    assert_ne!(p_v4, 0);
+    assert_eq!(
+        bind_tcp_strict(SocketAddr::from((Ipv4Addr::LOCALHOST, p_v4)), None)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AddrInUse
+    );
+    assert_eq!(
+        bind_tcp_strict(SocketAddr::from((Ipv4Addr::UNSPECIFIED, p_v4)), None)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AddrInUse
+    );
+    drop(s_v4);
+
+    // 2. Wildcard 0.0.0.0 blocks 127.0.0.1.
+    let s_any4 = bind_tcp_strict(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), None).unwrap();
+    let p_any4 = s_any4.local_addr().unwrap().as_socket().unwrap().port();
+    assert_eq!(
+        bind_tcp_strict(SocketAddr::from((Ipv4Addr::LOCALHOST, p_any4)), None)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AddrInUse
+    );
+    drop(s_any4);
+
+    // 3. Real OS UDP conflict matrix on 0.0.0.0 vs 127.0.0.1.
+    let u_any4 = bind_udp_strict(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), None).unwrap();
+    let p_udp = u_any4.local_addr().unwrap().as_socket().unwrap().port();
+    assert_eq!(
+        bind_udp_strict(SocketAddr::from((Ipv4Addr::LOCALHOST, p_udp)), None)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AddrInUse
+    );
+    drop(u_any4);
+
+    // 4. IPv6 ::1, dual-stack :: (v6only=0), and v6only=1 isolation against 0.0.0.0.
+    let s_lo6 = match bind_tcp_strict(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)), Some(true)) {
+        Ok(s) => s,
+        Err(err) if ipv6_unavailable(&err) => {
+            eprintln!("skipping IPv6 OS sentinel assertions (IPv6 unavailable: {err})");
+            return;
+        }
+        Err(err) => panic!("unexpected ::1 bind failure: {err}"),
+    };
+    let p_lo6 = s_lo6.local_addr().unwrap().as_socket().unwrap().port();
+    assert_eq!(
+        bind_tcp_strict(SocketAddr::from((Ipv6Addr::LOCALHOST, p_lo6)), Some(true))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AddrInUse
+    );
+    assert_eq!(
+        bind_tcp_strict(SocketAddr::from((Ipv6Addr::UNSPECIFIED, p_lo6)), Some(true))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AddrInUse
+    );
+    drop(s_lo6);
+
+    // Dual-stack `::` with v6only=0 blocks 127.0.0.1, 0.0.0.0, and ::1.
+    let s_dual =
+        bind_tcp_strict(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)), Some(false)).unwrap();
+    let p_dual = s_dual.local_addr().unwrap().as_socket().unwrap().port();
+    for (addr, v6only) in [
+        (SocketAddr::from((Ipv4Addr::LOCALHOST, p_dual)), None),
+        (SocketAddr::from((Ipv4Addr::UNSPECIFIED, p_dual)), None),
+        (SocketAddr::from((Ipv6Addr::LOCALHOST, p_dual)), Some(true)),
+    ] {
+        assert_eq!(
+            bind_tcp_strict(addr, v6only).unwrap_err().kind(),
+            ErrorKind::AddrInUse,
+            "expected AddrInUse for {addr} against dual-stack [::]:{p_dual} (v6only=0)"
+        );
+    }
+    drop(s_dual);
+
+    // `::` with v6only=1 blocks `::1` while permitting an independent `0.0.0.0` bind.
+    let s_v6 = bind_tcp_strict(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)), Some(true)).unwrap();
+    let p_v6 = s_v6.local_addr().unwrap().as_socket().unwrap().port();
+    assert_eq!(
+        bind_tcp_strict(SocketAddr::from((Ipv6Addr::LOCALHOST, p_v6)), Some(true))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AddrInUse
+    );
+    let _s_v4_coexist =
+        bind_tcp_strict(SocketAddr::from((Ipv4Addr::UNSPECIFIED, p_v6)), None).unwrap();
+}
+
+#[tokio::test]
+async fn gate_m12_waypipe_plan_validation_and_live_af_unix_relay() {
+    // Reject empty, NUL, self-redirect, Linux >= 108B, macOS host >= 104B, macOS abstract.
+    assert!(matches!(
+        WaypipePlan::new(WaypipeRole::Client, "", "/run/wp.sock", false),
+        Err(WaypipeError::EmptyPath { field: "guest" })
+    ));
+    assert!(matches!(
+        WaypipePlan::new(WaypipeRole::Client, "/tmp/w\0bad", "/run/wp.sock", false),
+        Err(WaypipeError::InteriorNul { field: "guest" })
+    ));
+    assert!(matches!(
+        WaypipePlan::new(WaypipeRole::Client, "/tmp/w", "/tmp/w", false),
+        Err(WaypipeError::SelfRedirect(_))
+    ));
+    let long_linux = format!("/{}", "a".repeat(107));
+    assert!(matches!(
+        WaypipePlan::new(WaypipeRole::Client, "/tmp/w", long_linux, false),
+        Err(WaypipeError::PathTooLong {
+            field: "bridge",
+            len: 108,
+            max: 107
+        })
+    ));
+    let long_macos = format!("/{}", "m".repeat(103));
+    let base_plan = WaypipePlan::new(WaypipeRole::Server, "/tmp/wayland-0", "/run/wp.sock", false)
+        .unwrap()
+        .with_disable_gpu(true);
+    assert!(matches!(
+        base_plan.clone().with_host_socket(long_macos.clone(), true),
+        Err(WaypipeError::PathTooLong {
+            field: "host",
+            len: 104,
+            max: 103
+        })
+    ));
+    // Same 104-byte path is valid on a Linux host (limit 107 pathname chars).
+    assert!(base_plan
+        .clone()
+        .with_host_socket(long_macos, false)
+        .is_ok());
+    assert!(matches!(
+        base_plan.clone().with_host_socket("\0fabric-display", true),
+        Err(WaypipeError::UnsupportedAbstractOnHost(_))
+    ));
+
+    // Valid Linux abstract-namespace encoding matches sockbridge-common::SunPathBuf.
+    let abs_plan =
+        WaypipePlan::new(WaypipeRole::Client, "wayland-guest", "fabric-wp-0", true).unwrap();
+    let bpf_abs = abs_plan.to_bpf_sun_path_buf().unwrap();
+    assert_eq!(bpf_abs.path[0], 0);
+    assert_eq!(&bpf_abs.path[1..bpf_abs.len as usize], b"fabric-wp-0");
+
+    // Valid macOS-host plan + controller registration + argv check.
+    let tmp = tempfile::tempdir().unwrap();
+    let host_sock = tmp.path().join("host.sock");
+    let bridge_sock = tmp.path().join("bridge.sock");
+    let plan = WaypipePlan::new(
+        WaypipeRole::Client,
+        "/tmp/wayland-0",
+        bridge_sock.to_str().unwrap(),
+        false,
+    )
+    .unwrap()
+    .with_host_socket(host_sock.to_str().unwrap(), cfg!(target_os = "macos"))
+    .unwrap()
+    .with_disable_gpu(true);
+
+    let bpf_buf = plan.to_bpf_sun_path_buf().unwrap();
+    assert_eq!(
+        &bpf_buf.path[..bpf_buf.len as usize],
+        bridge_sock.to_str().unwrap().as_bytes()
+    );
+    assert_eq!(
+        plan.waypipe_args(),
+        vec![
+            "--socket".to_string(),
+            bridge_sock.to_str().unwrap().to_string(),
+            "--no-gpu".to_string(),
+            "client".to_string(),
+        ]
+    );
+
+    let ctrl = SockbridgeController::new(
+        host(7),
+        LocalRouteTableSync::default(),
+        BindEnforcementMode::FourSocketSentinel,
+    );
+    assert_eq!(
+        plan.bind_and_register(&ctrl, 77, entity(0x42), LoopbackScope::MeshShared)
+            .await
+            .unwrap(),
+        1
+    );
+    let rewritten = ctrl.rewrite_unix_connect_path("/tmp/wayland-0");
+    assert_eq!(rewritten, bridge_sock.to_str().unwrap());
+
+    // Duplicate AF_UNIX bind on the same path fails with AddrInUse.
+    assert!(matches!(
+        ctrl.bind_unix_socket(
+            78,
+            entity(0x43),
+            "/tmp/wayland-0",
+            None,
+            false,
+            LoopbackScope::MeshShared,
+        )
+        .await,
+        Err(FabricError::AddrInUse(_))
+    ));
+
+    // Real AF_UNIX bidirectional relay from rewritten bridge path to host display socket.
+    let host_listener = UnixListener::bind(&host_sock).unwrap();
+    let bridge_listener = UnixListener::bind(&rewritten).unwrap();
+
+    let host_thread = thread::spawn(move || {
+        let (mut conn, _) = host_listener.accept().unwrap();
+        let mut buf = [0u8; 64];
+        let n = conn.read(&mut buf).unwrap();
+        conn.write_all(&buf[..n]).unwrap();
+    });
+
+    let relay_target = host_sock.clone();
+    let relay_thread = thread::spawn(move || {
+        let (mut client, _) = bridge_listener.accept().unwrap();
+        let mut upstream = UnixStream::connect(relay_target).unwrap();
+        let mut buf = [0u8; 64];
+        let n = client.read(&mut buf).unwrap();
+        upstream.write_all(&buf[..n]).unwrap();
+        let m = upstream.read(&mut buf).unwrap();
+        client.write_all(&buf[..m]).unwrap();
+    });
+
+    let mut guest = UnixStream::connect(&rewritten).unwrap();
+    guest.write_all(b"waypipe-wl-display-ping").unwrap();
+    let mut reply = [0u8; 64];
+    let got = guest.read(&mut reply).unwrap();
+    assert_eq!(&reply[..got], b"waypipe-wl-display-ping");
+
+    relay_thread.join().unwrap();
+    host_thread.join().unwrap();
+}
+
+#[cfg(all(feature = "ebpf", target_os = "linux"))]
+mod ebpf_tests {
+    use std::ffi::CStr;
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use sockbridge::bpf_loader::{
+        bpf_lsm_active, BpfLoaderError, SockbridgeBpf, UnixBpfEvent, SOCKBRIDGE_EBPF_BYTES,
+        SOCKBRIDGE_UNIX_CONNECT_BYTES,
+    };
+    use sockbridge::BindEnforcementMode;
+
+    struct ParsedElf {
+        e_type: u16,
+        e_machine: u16,
+        sections: Vec<(String, Vec<u8>)>,
+        symbols: Vec<String>,
+    }
+
+    fn read_u16_le(bytes: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes([bytes[off], bytes[off + 1]])
+    }
+
+    fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    }
+
+    fn read_u64_le(bytes: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ])
+    }
+
+    fn cstr_at(table: &[u8], off: usize) -> String {
+        CStr::from_bytes_until_nul(&table[off..])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn parse_bpf_elf(bytes: &[u8]) -> ParsedElf {
+        assert!(bytes.len() >= 64, "ELF shorter than 64-byte header");
+        assert_eq!(&bytes[0..4], b"\x7fELF", "bad ELF magic");
+        assert_eq!(bytes[4], 2, "expected ELFCLASS64");
+        assert_eq!(bytes[5], 1, "expected ELFDATA2LSB");
+
+        let e_type = read_u16_le(bytes, 16);
+        let e_machine = read_u16_le(bytes, 18);
+        let e_shoff = read_u64_le(bytes, 40) as usize;
+        let e_shentsize = read_u16_le(bytes, 58) as usize;
+        let e_shnum = read_u16_le(bytes, 60) as usize;
+        let e_shstrndx = read_u16_le(bytes, 62) as usize;
+        assert!(e_shentsize >= 64, "unexpected section header size");
+
+        let sh_slice = |idx: usize| -> &[u8] {
+            let start = e_shoff + idx * e_shentsize;
+            &bytes[start..start + e_shentsize]
+        };
+        let shstr_hdr = sh_slice(e_shstrndx);
+        let shstr_off = read_u64_le(shstr_hdr, 24) as usize;
+        let shstr_sz = read_u64_le(shstr_hdr, 32) as usize;
+        let shstrtab = &bytes[shstr_off..shstr_off + shstr_sz];
+
+        let mut sections = Vec::with_capacity(e_shnum);
+        let mut symtab_info = None;
+        for idx in 0..e_shnum {
+            let hdr = sh_slice(idx);
+            let name_off = read_u32_le(hdr, 0) as usize;
+            let sh_type = read_u32_le(hdr, 4);
+            let off = read_u64_le(hdr, 24) as usize;
+            let size = read_u64_le(hdr, 32) as usize;
+            let link = read_u32_le(hdr, 40) as usize;
+            let entsize = read_u64_le(hdr, 56) as usize;
+            let name = cstr_at(shstrtab, name_off);
+            let data = if sh_type == 8 || size == 0 {
+                Vec::new()
+            } else {
+                bytes[off..off + size].to_vec()
+            };
+            if sh_type == 2 {
+                // SHT_SYMTAB
+                symtab_info = Some((off, size, link, entsize));
+            }
+            sections.push((name, data));
+        }
+
+        let mut symbols = Vec::new();
+        if let Some((sym_off, sym_sz, str_idx, entsize)) = symtab_info {
+            let str_data = &sections[str_idx].1;
+            let count = sym_sz / entsize;
+            for i in 0..count {
+                let st_name = read_u32_le(bytes, sym_off + i * entsize) as usize;
+                let sym = cstr_at(str_data, st_name);
+                if !sym.is_empty() {
+                    symbols.push(sym);
+                }
+            }
+        }
+
+        ParsedElf {
+            e_type,
+            e_machine,
+            sections,
+            symbols,
+        }
+    }
+
+    fn has_section(elf: &ParsedElf, name: &str) -> bool {
+        elf.sections.iter().any(|(n, _)| n == name)
+    }
+
+    fn section_data<'a>(elf: &'a ParsedElf, name: &str) -> &'a [u8] {
+        elf.sections
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, d)| d.as_slice())
+            .unwrap_or_else(|| panic!("missing section {name}"))
+    }
+
+    #[test]
+    fn gate_m12_bpf_elf_structural_validation() {
+        let main_elf = parse_bpf_elf(SOCKBRIDGE_EBPF_BYTES);
+        assert_eq!(main_elf.e_type, 1, "expected ET_REL");
+        assert_eq!(main_elf.e_machine, 247, "expected EM_BPF");
+        assert_eq!(section_data(&main_elf, "license"), b"Dual MIT/GPL\0");
+        assert!(has_section(&main_elf, ".BTF"), "missing .BTF section");
+        assert!(
+            has_section(&main_elf, ".maps") || has_section(&main_elf, "maps"),
+            "missing BPF maps section; got {:?}",
+            main_elf.sections.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        );
+        for sec in [
+            "sockops",
+            "cgroup/setsockopt",
+            "cgroup/post_bind4",
+            "cgroup/post_bind6",
+            "cgroup/sock_release",
+            "lsm/socket_bind",
+            "fexit/unix_bind",
+            "fentry/unix_release",
+        ] {
+            assert!(
+                has_section(&main_elf, sec),
+                "sockbridge-ebpf missing section {sec}; got {:?}",
+                main_elf.sections.iter().map(|(n, _)| n).collect::<Vec<_>>()
+            );
+        }
+        for sym in [
+            "sb_sockops",
+            "sb_setsockopt",
+            "sb_post_bind4",
+            "sb_post_bind6",
+            "sb_sock_release",
+            "sb_socket_bind",
+            "sb_unix_bind",
+            "sb_unix_release",
+            "SK_STATE",
+            "LISTEN_COUNT",
+            "COUNTERS",
+            "RESERVED_PORTS",
+            "EVENTS",
+        ] {
+            assert!(
+                main_elf.symbols.iter().any(|s| s == sym),
+                "sockbridge-ebpf missing symbol {sym}"
+            );
+        }
+
+        let unix_elf = parse_bpf_elf(SOCKBRIDGE_UNIX_CONNECT_BYTES);
+        assert_eq!(unix_elf.e_type, 1, "expected ET_REL");
+        assert_eq!(unix_elf.e_machine, 247, "expected EM_BPF");
+        assert_eq!(section_data(&unix_elf, "license"), b"Dual MIT/GPL\0");
+        assert!(has_section(&unix_elf, ".BTF"), "missing .BTF section");
+        assert!(
+            has_section(&unix_elf, ".maps") || has_section(&unix_elf, "maps"),
+            "missing BPF maps section"
+        );
+        assert!(
+            has_section(&unix_elf, "cgroup/connect_unix"),
+            "sockbridge-unix-connect missing cgroup/connect_unix; got {:?}",
+            unix_elf.sections.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        );
+        for sym in [
+            "sb_connect_unix",
+            "UNIX_REWRITE",
+            "bpf_sock_addr_set_sun_path",
+        ] {
+            assert!(
+                unix_elf.symbols.iter().any(|s| s == sym),
+                "sockbridge-unix-connect missing symbol {sym}"
+            );
+        }
+    }
+
+    struct TempCgroup(PathBuf);
+
+    impl TempCgroup {
+        fn create() -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = PathBuf::from(format!(
+                "/sys/fs/cgroup/sockbridge-m12-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir(&path)
+                .unwrap_or_else(|e| panic!("failed to create temp cgroup {}: {e}", path.display()));
+            Self(path)
+        }
+    }
+
+    impl Drop for TempCgroup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Linux root/CAP_BPF+CAP_NET_ADMIN and FABRIC_LIVE_BPF=1"]
+    fn gate_m12_live_linux_bpf_load_attach_and_reserve_port() {
+        if std::env::var("FABRIC_LIVE_BPF").as_deref() != Ok("1") {
+            eprintln!("skipping live BPF test: set FABRIC_LIVE_BPF=1");
+            return;
+        }
+
+        let lsm_list = fs::read_to_string("/sys/kernel/security/lsm")
+            .unwrap_or_else(|e| format!("<unreadable: {e}>"));
+        let btf_present = PathBuf::from("/sys/kernel/btf/vmlinux").exists();
+        let lsm_active = bpf_lsm_active();
+        eprintln!(
+            "live BPF environment: lsm={:?}, bpf_lsm_active={lsm_active}, btf_vmlinux={btf_present}",
+            lsm_list.trim()
+        );
+        assert!(btf_present, "/sys/kernel/btf/vmlinux is required");
+
+        let cgroup = TempCgroup::create();
+        let probe_sock = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let mut bpf = match SockbridgeBpf::load_and_attach(&cgroup.0) {
+            Ok(mut attached) => {
+                assert_eq!(
+                    attached.enforcement_mode(),
+                    BindEnforcementMode::BpfLsmSocketBind
+                );
+                attached
+                    .reserve_port(port, &cgroup.0)
+                    .expect("reserve_port failed");
+                let bind_res = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+                if lsm_active {
+                    let err = bind_res.expect_err(
+                        "foreign cgroup bind must fail with EADDRINUSE when bpf LSM is active",
+                    );
+                    assert_eq!(err.kind(), ErrorKind::AddrInUse);
+                    eprintln!("live LSM enforcement verified: foreign bind returned EADDRINUSE");
+                } else {
+                    match bind_res {
+                        Ok(sock) => {
+                            drop(sock);
+                            eprintln!(
+                                "NOTE: all 8 BPF programs loaded and attached on this kernel, \
+                                 but lsm/socket_bind did NOT block foreign bind on port {port} \
+                                 because 'bpf' is not active in /sys/kernel/security/lsm ({})",
+                                lsm_list.trim()
+                            );
+                        }
+                        Err(err) if err.kind() == ErrorKind::AddrInUse => {
+                            eprintln!(
+                                "UNEXPECTED: foreign bind on port {port} returned EADDRINUSE even \
+                                 without 'bpf' in /sys/kernel/security/lsm"
+                            );
+                        }
+                        Err(err) => panic!("unexpected bind error on port {port}: {err}"),
+                    }
+                }
+                attached.release_port(port).expect("release_port failed");
+                let _ok = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+                    .expect("bind must succeed after release_port");
+                attached
+            }
+            Err(strict_err) => {
+                assert!(
+                    !lsm_active,
+                    "expected full 8-program attach with bpf LSM active, got: {strict_err}"
+                );
+                eprintln!(
+                    "strict load_and_attach failed as expected without bpf LSM: {strict_err}"
+                );
+                assert!(
+                    matches!(
+                        strict_err,
+                        BpfLoaderError::Program {
+                            name: "sb_socket_bind",
+                            ..
+                        }
+                    ),
+                    "expected sb_socket_bind failure, got: {strict_err}"
+                );
+
+                let (mut attached, mode) = SockbridgeBpf::load_and_attach_with_fallback(&cgroup.0)
+                    .expect("non-LSM 7-program attach failed");
+                assert_eq!(mode, BindEnforcementMode::FourSocketSentinel);
+                attached
+                    .reserve_port(port, &cgroup.0)
+                    .expect("reserve_port map write failed");
+                attached
+                    .release_port(port)
+                    .expect("release_port map delete failed");
+                attached
+            }
+        };
+
+        assert_eq!(
+            bpf.active_listen_count(sockbridge_common::PROTO_TCP, port)
+                .unwrap(),
+            0
+        );
+        assert_eq!(bpf.established_sock_count().unwrap(), 0);
+
+        // Verify system-wide fexit/unix_bind and fentry/unix_release emit ringbuf events.
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("live-bpf.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        drop(listener);
+        let events = bpf.drain_unix_events().unwrap();
+        let target = sock_path.to_str().unwrap().as_bytes();
+        let bound_sock = events.iter().find_map(|ev| match ev {
+            UnixBpfEvent::Bound { sock, sun_path } if sun_path == target => Some(*sock),
+            _ => None,
+        });
+        assert!(
+            bound_sock.is_some(),
+            "expected fexit/unix_bind event for {sock_path:?}, got {events:?}"
+        );
+        let bound_sock = bound_sock.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, UnixBpfEvent::Released { sock } if *sock == bound_sock)),
+            "expected fentry/unix_release event for sock {bound_sock}, got {events:?}"
+        );
+    }
+}

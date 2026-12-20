@@ -1,0 +1,20 @@
+[package]
+name = "sockbridge-ebpf"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/ExaDev/sockbridge"
+description = "sockbridge eBPF programs (aya-ebpf, emitted from Rust; built by the sockbridge build script)"
+publish = false
+
+[dependencies]
+aya-ebpf = "0.3"
+sockbridge-common = { path = "../sockbridge-common" }
+
+[[bin]]
+name = "sockbridge-ebpf"
+path = "src/main.rs"
+
+[[bin]]
+name = "sockbridge-unix-connect"
+path = "src/unix_connect.rs"

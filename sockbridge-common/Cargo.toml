@@ -1,0 +1,14 @@
+[package]
+name = "sockbridge-common"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/ExaDev/sockbridge"
+description = "Shared #[repr(C)] map layouts between the sockbridge eBPF programs and the userspace loader"
+
+[features]
+# Implements `aya::Pod` for the map types so userspace can read and write them.
+user = ["dep:aya"]
+
+[dependencies]
+aya = { version = "0.16", optional = true, default-features = false }

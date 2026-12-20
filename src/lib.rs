@@ -7,9 +7,12 @@
 //! - Dual-stack `::` `v6only=0/1`, `port=0`, `SO_REUSEPORT`, `fexit/unix_bind`, `waypipe` `sun_path` rewrite
 //! - `NETLINK_SOCK_DIAG` restore & causal CRDT endpoint replication over [`RouteTableSync`]
 
+#[cfg(all(feature = "ebpf", target_os = "linux"))]
+pub mod bpf_loader;
 pub mod conflict;
 pub mod crdt;
 pub mod ebpf_model;
+pub mod waypipe;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -21,12 +24,15 @@ use fabric_traits::{
     EndpointTuple, FabricError, FabricResult, ListenerState, LoopbackScope, RouteTableSync,
 };
 
+#[cfg(all(feature = "ebpf", target_os = "linux"))]
+pub use bpf_loader::{BpfLoaderError, SockbridgeBpf, UnixBpfEvent};
 pub use conflict::{BindConflictEnforcer, BindEnforcementMode, FourSocketSentinelBinding};
 pub use crdt::{CrdtClock, CrdtListenerRecord, EndpointCrdt};
 pub use ebpf_model::{EbpfHookError, SkStorageEntry, SockDiagRecord, SockStorageTracker};
+pub use waypipe::{WaypipeError, WaypipePlan, WaypipeRole};
 
-/// Crate revision aligned with Milestone M3 (`Spike S6` complete).
-pub const CONTRACT_REVISION: &str = "m3-sockbridge-s6";
+/// Crate revision aligned with Milestone M12 (B6: compiled `aya-ebpf` programs and `waypipe` wiring).
+pub const CONTRACT_REVISION: &str = "m12-sockbridge-b6";
 
 /// Full `sockbridge` dataplane + CRDT controller driving any [`RouteTableSync`] control plane.
 #[derive(Debug)]
@@ -266,10 +272,7 @@ impl<S: RouteTableSync> SockbridgeController<S> {
     }
 
     pub fn crdt_snapshot(&self) -> EndpointCrdt {
-        self.crdt
-            .lock()
-            .map(|c| c.clone())
-            .unwrap_or_default()
+        self.crdt.lock().map(|c| c.clone()).unwrap_or_default()
     }
 }
 
@@ -332,7 +335,10 @@ impl RouteTableSync for LocalRouteTableSync {
                 loopback_scope: LoopbackScope::MeshShared,
             });
         }
-        let _ = (IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST));
+        let _ = (
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        );
         Ok(resolved)
     }
 
