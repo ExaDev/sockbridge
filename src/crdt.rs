@@ -41,7 +41,13 @@ pub struct EndpointCrdt {
 }
 
 impl EndpointCrdt {
-    pub fn apply_local(&mut self, host_id: HostId, seq: u64, state: ListenerState, tombstone: bool) {
+    pub fn apply_local(
+        &mut self,
+        host_id: HostId,
+        seq: u64,
+        state: ListenerState,
+        tombstone: bool,
+    ) {
         let ep_key = SockStorageTracker::endpoint_key(&state.endpoint);
         let key = (state.entity_id, ep_key);
         let incoming = CrdtListenerRecord {

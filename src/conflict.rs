@@ -37,7 +37,11 @@ pub struct FourSocketSentinelBinding {
 }
 
 impl FourSocketSentinelBinding {
-    pub fn new(port: u16, so_reuseaddr: bool, so_reuseport: bool) -> Result<Self, SentinelConfigError> {
+    pub fn new(
+        port: u16,
+        so_reuseaddr: bool,
+        so_reuseport: bool,
+    ) -> Result<Self, SentinelConfigError> {
         if so_reuseaddr || so_reuseport {
             return Err(SentinelConfigError::SentinelSocketOptionUnsafe);
         }
@@ -149,8 +153,7 @@ impl BindConflictEnforcer {
             if let EndpointTuple::Ip { port, protocol, .. } = &resolved {
                 let sentinel = FourSocketSentinelBinding::new(*port, false, false)
                     .map_err(|e| FabricError::InvalidState(e.to_string()))?;
-                self.sentinels
-                    .insert((protocol.clone(), *port), sentinel);
+                self.sentinels.insert((protocol.clone(), *port), sentinel);
             }
         }
 
@@ -184,7 +187,9 @@ impl BindConflictEnforcer {
                 return Ok(candidate);
             }
         }
-        Err(FabricError::AddrInUse("ephemeral port space exhausted".into()))
+        Err(FabricError::AddrInUse(
+            "ephemeral port space exhausted".into(),
+        ))
     }
 
     fn endpoints_conflict(a: &EndpointTuple, b: &EndpointTuple) -> bool {

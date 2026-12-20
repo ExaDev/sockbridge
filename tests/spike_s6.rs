@@ -80,10 +80,16 @@ async fn spike_s6_sk_storage_refcount_dual_stack_v6only_port0_and_eaddrinuse() {
         v6only: false,
     };
     assert_eq!(
-        ctrl.bind_and_listen_tcp(200, e1, v6_only_ep.clone(), false, LoopbackScope::MeshShared)
-            .await
-            .unwrap()
-            .1,
+        ctrl.bind_and_listen_tcp(
+            200,
+            e1,
+            v6_only_ep.clone(),
+            false,
+            LoopbackScope::MeshShared
+        )
+        .await
+        .unwrap()
+        .1,
         1
     );
     assert_eq!(

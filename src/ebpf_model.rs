@@ -178,7 +178,10 @@ impl SockStorageTracker {
 
     /// `STATE_CB` `TCP_CLOSE` or `INET_SOCK_RELEASE` / `shutdown(2)`:
     /// decrements `active_listen_count` strictly when `is_registered_listener == true`.
-    pub fn on_sock_close_or_release(&mut self, sock_cookie: u64) -> Option<(EntityId, EndpointTuple, u32)> {
+    pub fn on_sock_close_or_release(
+        &mut self,
+        sock_cookie: u64,
+    ) -> Option<(EntityId, EndpointTuple, u32)> {
         let entry = self.entries.remove(&sock_cookie)?;
         if entry.is_accepted_child || !entry.is_registered_listener {
             return None;
@@ -223,7 +226,10 @@ impl SockStorageTracker {
     }
 
     /// `TRACING` `fentry/unix_release_sock`: clears bound `AF_UNIX` path on close.
-    pub fn on_fentry_unix_release_sock(&mut self, sock_cookie: u64) -> Option<(EntityId, EndpointTuple, u32)> {
+    pub fn on_fentry_unix_release_sock(
+        &mut self,
+        sock_cookie: u64,
+    ) -> Option<(EntityId, EndpointTuple, u32)> {
         self.bound_unix_paths.remove(&sock_cookie);
         self.on_sock_close_or_release(sock_cookie)
     }
