@@ -68,7 +68,7 @@ fn bind(sock_cookie: u64, sun_path: &str, kind: UnixSocketKind) -> UnixBind<'_> 
 
 fn controller(routes: &Routes) -> SockbridgeController<Routes> {
     SockbridgeController::new(
-        HostId([1; 32]),
+        HostId([!1; 32]),
         MemberId([1; 32]),
         routes.clone(),
         BindEnforcementMode::BpfLsmSocketBind,
