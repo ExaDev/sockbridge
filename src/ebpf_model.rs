@@ -55,7 +55,7 @@ pub struct SockStorageTracker {
     active_listen_counts: BTreeMap<(EntityId, String), u32>,
     /// `CGROUP_SOCK_ADDR` `AF_UNIX` path rewrites (`guest_sun_path -> host_waypipe_or_bridge_path`).
     unix_path_rewrites: BTreeMap<String, String>,
-    /// Active bound `AF_UNIX` endpoints updated by `fexit/unix_bind` & cleared by `fentry/unix_release_sock`.
+    /// Active bound `AF_UNIX` endpoints updated by `fexit/unix_bind` & cleared by `fentry/unix_release`.
     bound_unix_paths: BTreeMap<u64, (EntityId, String)>,
 }
 
@@ -225,8 +225,8 @@ impl SockStorageTracker {
         )
     }
 
-    /// `TRACING` `fentry/unix_release_sock`: clears bound `AF_UNIX` path on close.
-    pub fn on_fentry_unix_release_sock(
+    /// `TRACING` `fentry/unix_release`: clears bound `AF_UNIX` path on close.
+    pub fn on_fentry_unix_release(
         &mut self,
         sock_cookie: u64,
     ) -> Option<(EntityId, EndpointTuple, u32)> {
