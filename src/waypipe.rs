@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use sockbridge_common::{SunPathBuf, SUN_PATH_LEN};
 use thiserror::Error;
 
-use crate::ebpf_model::{EbpfHookError, SockStorageTracker};
-use crate::SockbridgeController;
+use crate::ebpf_model::{EbpfHookError, SockStorageTracker, UnixSocketKind};
+use crate::{SockbridgeController, UnixBind};
 
 /// Linux `sizeof(sockaddr_un.sun_path)` used inside Linux microVM guests.
 pub const LINUX_SUN_PATH_LEN: usize = SUN_PATH_LEN;
@@ -205,7 +205,7 @@ impl WaypipePlan {
         Ok(())
     }
 
-    /// Binds the guest `AF_UNIX` endpoint and registers the `waypipe` redirect in `controller`.
+    /// Reserves the guest `AF_UNIX` name for a stream socket bound as `sock_cookie` and registers the `waypipe` redirect in `controller`. The socket is published once [`SockbridgeController::listen_unix_socket`] sees it listen.
     pub async fn bind_and_register<S: RouteTableSync>(
         &self,
         controller: &SockbridgeController<S>,
@@ -215,12 +215,15 @@ impl WaypipePlan {
     ) -> FabricResult<u32> {
         controller
             .bind_unix_socket(
-                sock_cookie,
-                entity_id,
-                &self.guest_sun_path,
+                UnixBind {
+                    sock_cookie,
+                    entity_id,
+                    sun_path: &self.guest_sun_path,
+                    abstract_ns: self.abstract_ns,
+                    kind: UnixSocketKind::Stream,
+                    scope,
+                },
                 Some(&self.bridge_sun_path),
-                self.abstract_ns,
-                scope,
             )
             .await
     }

@@ -164,8 +164,8 @@ mod unix_tests {
     use fabric_schema::identity::{HostId, MemberId};
     use fabric_traits::{FabricError, LoopbackScope};
     use sockbridge::{
-        BindEnforcementMode, LocalRouteTableSync, SockbridgeController, WaypipeError, WaypipePlan,
-        WaypipeRole,
+        BindEnforcementMode, LocalRouteTableSync, SockbridgeController, UnixBind, UnixSocketKind,
+        WaypipeError, WaypipePlan, WaypipeRole,
     };
     use socket2::{Domain, Protocol, Socket, Type};
 
@@ -406,20 +406,25 @@ mod unix_tests {
             plan.bind_and_register(&ctrl, 77, entity(0x42), LoopbackScope::MeshShared)
                 .await
                 .unwrap(),
-            1
+            0,
+            "a bound stream socket refuses connections until it listens"
         );
+        assert_eq!(ctrl.listen_unix_socket(77).await.unwrap(), 1);
         let rewritten = ctrl.rewrite_unix_connect_path("/tmp/wayland-0");
         assert_eq!(rewritten, bridge_sock.to_str().unwrap());
 
         // Duplicate AF_UNIX bind on the same path fails with AddrInUse.
         assert!(matches!(
             ctrl.bind_unix_socket(
-                78,
-                entity(0x43),
-                "/tmp/wayland-0",
+                UnixBind {
+                    sock_cookie: 78,
+                    entity_id: entity(0x43),
+                    sun_path: "/tmp/wayland-0",
+                    abstract_ns: false,
+                    kind: UnixSocketKind::Stream,
+                    scope: LoopbackScope::MeshShared,
+                },
                 None,
-                false,
-                LoopbackScope::MeshShared,
             )
             .await,
             Err(FabricError::AddrInUse(_))
@@ -475,7 +480,7 @@ mod ebpf_tests {
         bpf_lsm_active, BindOwner, BpfLoaderError, BpfObjects, SockbridgeBpf, UnixBpfEvent,
         SOCKBRIDGE_EBPF_BYTES, SOCKBRIDGE_UNIX_CONNECT_BYTES,
     };
-    use sockbridge::{BindEnforcementMode, WaypipePlan, WaypipeRole};
+    use sockbridge::{BindEnforcementMode, UnixSocketKind, WaypipePlan, WaypipeRole};
 
     struct ParsedElf {
         e_type: u16,
@@ -611,6 +616,7 @@ mod ebpf_tests {
             "cgroup/sock_release",
             "lsm/socket_bind",
             "fexit/unix_bind",
+            "fexit/unix_listen",
             "fentry/unix_release",
         ] {
             assert!(
@@ -627,6 +633,7 @@ mod ebpf_tests {
             "sb_sock_release",
             "sb_socket_bind",
             "sb_unix_bind",
+            "sb_unix_listen",
             "sb_unix_release",
             "SK_STATE",
             "LISTEN_COUNT",
@@ -979,27 +986,67 @@ mod ebpf_tests {
         );
         check_unix_redirects(&mut bpf, &cgroup);
 
-        // Verify system-wide fexit/unix_bind and fentry/unix_release emit ringbuf events.
-        let tmp = tempfile::tempdir().unwrap();
-        let sock_path = tmp.path().join("live-bpf.sock");
-        let listener = UnixListener::bind(&sock_path).unwrap();
-        drop(listener);
-        let events = bpf.drain_unix_events().unwrap();
-        let target = sock_path.to_str().unwrap().as_bytes();
-        let bound_sock = events.iter().find_map(|ev| match ev {
-            UnixBpfEvent::Bound { sock, sun_path } if sun_path == target => Some(*sock),
-            _ => None,
-        });
-        assert!(
-            bound_sock.is_some(),
-            "expected fexit/unix_bind event for {sock_path:?}, got {events:?}"
-        );
-        let bound_sock = bound_sock.unwrap();
-        assert!(
-            events
-                .iter()
-                .any(|ev| matches!(ev, UnixBpfEvent::Released { sock } if *sock == bound_sock)),
-            "expected fentry/unix_release event for sock {bound_sock}, got {events:?}"
-        );
+        check_unix_events(&mut bpf);
+    }
+
+    /// Every bind, successful `listen(2)` and release of an `AF_UNIX` socket is reported in order, with the kind of the socket and its exact name.
+    fn check_unix_events(bpf: &mut SockbridgeBpf) {
+        let dir = tempfile::tempdir().unwrap();
+        bpf.drain_unix_events().unwrap();
+        for (kind, ty) in [
+            (UnixSocketKind::Stream, socket2::Type::STREAM),
+            (UnixSocketKind::SeqPacket, socket2::Type::SEQPACKET),
+            (UnixSocketKind::Datagram, socket2::Type::DGRAM),
+        ] {
+            let path = dir.path().join(format!("{kind:?}"));
+            let path = path.to_str().unwrap();
+            let name = format!("sockbridge-events-{}-{kind:?}", std::process::id());
+            for (addr, sun_path) in [
+                (
+                    socket2::SockAddr::unix(path).unwrap(),
+                    path.as_bytes().to_vec(),
+                ),
+                (
+                    socket2::SockAddr::unix(format!("\0{name}")).unwrap(),
+                    format!("\0{name}").into_bytes(),
+                ),
+            ] {
+                let socket = socket2::Socket::new(socket2::Domain::UNIX, ty, None).unwrap();
+                socket.bind(&addr).unwrap();
+                let bound = bpf.drain_unix_events().unwrap();
+                let sock = bound
+                    .iter()
+                    .find_map(|event| match event {
+                        UnixBpfEvent::Bound {
+                            sock,
+                            kind: seen,
+                            sun_path: name,
+                        } if *name == sun_path => {
+                            assert_eq!(*seen, kind);
+                            Some(*sock)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("no bind of {addr:?} in {bound:?}"));
+                let listening = UnixBpfEvent::Listening { sock };
+                assert!(!bound.contains(&listening), "bound is not listening");
+
+                assert_eq!(
+                    socket.listen(1).is_ok(),
+                    kind != UnixSocketKind::Datagram,
+                    "datagram sockets do not listen"
+                );
+                let listened = bpf.drain_unix_events().unwrap();
+                assert_eq!(
+                    listened.contains(&listening),
+                    kind != UnixSocketKind::Datagram,
+                    "{kind:?}: {listened:?}"
+                );
+                drop(socket);
+                let released = bpf.drain_unix_events().unwrap();
+                assert!(released.contains(&UnixBpfEvent::Released { sock }));
+            }
+        }
+        eprintln!("live AF_UNIX bind, listen and release events verified");
     }
 }

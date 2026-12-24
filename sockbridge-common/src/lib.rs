@@ -27,6 +27,15 @@ pub const PROTO_UDP: u8 = 17;
 pub const UNIX_EVENT_BOUND: u32 = 1;
 /// [`UnixEvent::kind`] for `unix_release`.
 pub const UNIX_EVENT_RELEASED: u32 = 2;
+/// [`UnixEvent::kind`] for a successful `unix_listen`.
+pub const UNIX_EVENT_LISTENING: u32 = 3;
+
+/// `SOCK_STREAM` on Linux.
+pub const SOCK_STREAM: i16 = 1;
+/// `SOCK_DGRAM` on Linux.
+pub const SOCK_DGRAM: i16 = 2;
+/// `SOCK_SEQPACKET` on Linux.
+pub const SOCK_SEQPACKET: i16 = 5;
 
 /// Slots in the `LISTEN_COUNT` per-CPU array: `(proto == udp) << 16 | port`.
 pub const LISTEN_SLOTS: u32 = 1 << 17;
@@ -60,16 +69,14 @@ pub struct SockState {
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct UnixEvent {
-    /// [`UNIX_EVENT_BOUND`] or [`UNIX_EVENT_RELEASED`].
+    /// [`UNIX_EVENT_BOUND`], [`UNIX_EVENT_LISTENING`] or [`UNIX_EVENT_RELEASED`].
     pub kind: u32,
-    /// Always zero.
-    pub pad: u32,
-    /// Kernel address of the `struct socket` that both `unix_bind` and `unix_release` receive.
+    /// `struct socket.type`: [`SOCK_STREAM`], [`SOCK_DGRAM`] or [`SOCK_SEQPACKET`].
+    pub sock_type: u32,
+    /// Kernel address of the `struct socket` that `unix_bind`, `unix_listen` and `unix_release` all receive.
     pub sock: u64,
-    /// `sockaddr_un.sun_path` of the bind (zeroed for a release); an abstract name starts with NUL.
-    pub sun_path: [u8; SUN_PATH_LEN],
-    /// Always zero; keeps the struct free of implicit padding.
-    pub tail: [u8; 4],
+    /// Name given to a bind. Empty for the other events, and for a bind that left the choice of an abstract name to the kernel.
+    pub sun_path: SunPathBuf,
 }
 
 const _: () = {
