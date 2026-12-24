@@ -1,30 +1,52 @@
-//! Linux loader for the `sockbridge-ebpf` programs: loads the object built by `build.rs`, attaches
-//! every program and reads the maps back as the numbers [`crate::SockStorageTracker`] models.
+//! Linux loader for the `sockbridge-ebpf` programs: loads and attaches them, and reads the maps back as the numbers [`crate::SockStorageTracker`] models.
 
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::conflict::BindEnforcementMode;
+use crate::unix_connect::{UnixConnect, UnixConnectError};
+use crate::waypipe::{WaypipeError, WaypipePlan};
 use aya::maps::{HashMap, PerCpuArray, RingBuf};
 use aya::programs::{CgroupAttachMode, CgroupSock, CgroupSockopt, FEntry, FExit, Lsm, SockOps};
 use aya::{Btf, Ebpf, EbpfError};
 use sockbridge_common::{
-    SockState, UnixEvent, COUNTER_ESTABLISHED, COUNTER_SLOTS, LISTEN_SLOTS, PROTO_UDP,
+    SockState, UnixEvent, UnixRewriteKey, COUNTER_ESTABLISHED, COUNTER_SLOTS, LISTEN_SLOTS,
+    PROTO_UDP,
 };
 use thiserror::Error;
 
 /// Compiled `sockbridge-ebpf` ELF object emitted from Rust via `aya-ebpf` by `build.rs`.
+#[cfg(feature = "ebpf")]
 pub static SOCKBRIDGE_EBPF_BYTES: &[u8] =
     aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sockbridge-ebpf"));
 
-/// Compiled `sockbridge-unix-connect` ELF object (`cgroup/connect_unix` +
-/// `bpf_sock_addr_set_sun_path`) emitted from Rust via `aya-ebpf` by `build.rs`.
-///
-/// Kept separate from [`SOCKBRIDGE_EBPF_BYTES`] because `aya` 0.16 rejects the
-/// `cgroup/connect_unix` section (`BPF_CGROUP_UNIX_CONNECT`).
+/// Compiled `sockbridge-unix-connect` ELF object emitted from Rust via `aya-ebpf` by `build.rs`.
+#[cfg(feature = "ebpf")]
 pub static SOCKBRIDGE_UNIX_CONNECT_BYTES: &[u8] =
     aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/sockbridge-unix-connect"));
+
+/// The two ELF objects that make up the dataplane, as built from the `sockbridge-ebpf` crate.
+///
+/// The bytes must be aligned to 8, which a `Vec` filled by [`std::fs::read`] is.
+#[derive(Debug, Clone, Copy)]
+pub struct BpfObjects<'a> {
+    /// The `sockbridge-ebpf` binary: every program except the next one.
+    pub programs: &'a [u8],
+    /// The `sockbridge-unix-connect` binary.
+    pub unix_connect: &'a [u8],
+}
+
+#[cfg(feature = "ebpf")]
+impl BpfObjects<'static> {
+    /// The objects built together with this crate.
+    pub fn embedded() -> Self {
+        Self {
+            programs: SOCKBRIDGE_EBPF_BYTES,
+            unix_connect: SOCKBRIDGE_UNIX_CONNECT_BYTES,
+        }
+    }
+}
 
 /// Failure loading, attaching or reading the programs.
 #[derive(Debug, Error)]
@@ -48,6 +70,12 @@ pub enum BpfLoaderError {
         kind: &'static str,
         name: &'static str,
     },
+    #[error(transparent)]
+    Waypipe(#[from] WaypipeError),
+    #[error(transparent)]
+    UnixConnect(#[from] UnixConnectError),
+    #[error("the unix connect program is not attached, because the kernel predates Linux 6.7")]
+    UnixConnectUnavailable,
     #[error("cgroup {path}: {source}")]
     Cgroup {
         path: String,
@@ -68,6 +96,7 @@ pub enum UnixBpfEvent {
 pub struct SockbridgeBpf {
     ebpf: Ebpf,
     enforcement_mode: BindEnforcementMode,
+    unix_connect: Option<UnixConnect>,
 }
 
 /// Returns `true` when `bpf` is listed in `/sys/kernel/security/lsm` on the running kernel.
@@ -75,6 +104,16 @@ pub fn bpf_lsm_active() -> bool {
     std::fs::read_to_string("/sys/kernel/security/lsm")
         .map(|s| s.split(',').any(|lsm| lsm.trim() == "bpf"))
         .unwrap_or(false)
+}
+
+/// The id `bpf_get_current_cgroup_id` reports for a process in the cgroup directory `path`, which is its inode number.
+fn cgroup_id(path: &Path) -> Result<u64, BpfLoaderError> {
+    Ok(std::fs::metadata(path)
+        .map_err(|source| BpfLoaderError::Cgroup {
+            path: path.display().to_string(),
+            source,
+        })?
+        .ino())
 }
 
 fn program_err(name: &'static str) -> impl FnOnce(aya::programs::ProgramError) -> BpfLoaderError {
@@ -86,31 +125,36 @@ fn map_err(name: &'static str) -> impl FnOnce(aya::maps::MapError) -> BpfLoaderE
 }
 
 impl SockbridgeBpf {
-    /// Loads the object and attaches every program, including `lsm/socket_bind`: the cgroup
-    /// programs attach to `cgroup`, and the LSM and tracing programs attach system-wide.
+    /// Loads `objects` and attaches every program: the cgroup programs to `cgroup`, the LSM and tracing programs system-wide.
     ///
-    /// Requires `CAP_BPF` and `CAP_NET_ADMIN` (in practice root), a kernel with BTF, `CONFIG_BPF_LSM`
-    /// with `bpf` in the active `lsm=` list for `sb_socket_bind`, and kernel 6.1+ for the
-    /// `post_bind` and `sock_release` hooks.
-    pub fn load_and_attach(cgroup: &Path) -> Result<Self, BpfLoaderError> {
-        Self::load_and_attach_inner(cgroup, true)
+    /// Requires `CAP_BPF` and `CAP_NET_ADMIN` (in practice root), a kernel with BTF, `bpf` in the active `lsm=` list for `sb_socket_bind`, and Linux 6.7 or later for `sb_connect_unix`.
+    ///
+    /// # Errors
+    ///
+    /// The first program that does not load or attach; nothing stays attached.
+    pub fn load_and_attach(objects: BpfObjects<'_>, cgroup: &Path) -> Result<Self, BpfLoaderError> {
+        Self::attach(objects, cgroup, true, true)
     }
 
-    /// Loads the object and attaches the cgroup and tracing programs, attaching `lsm/socket_bind`
-    /// when `bpf` is active in `/sys/kernel/security/lsm` and otherwise reporting
-    /// [`BindEnforcementMode::FourSocketSentinel`] so userspace enforces `-EADDRINUSE` via the
-    /// 4-socket sentinel fallback.
+    /// Like [`Self::load_and_attach`], but leaves out what the running kernel cannot do: `lsm/socket_bind` without `bpf` in `/sys/kernel/security/lsm`, when [`Self::enforcement_mode`] is [`BindEnforcementMode::FourSocketSentinel`] and userspace holds the sentinels, and `cgroup/connect_unix` before Linux 6.7, when [`Self::unix_connect_attached`] is false.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load_and_attach`], for the programs the kernel does support.
     pub fn load_and_attach_with_fallback(
+        objects: BpfObjects<'_>,
         cgroup: &Path,
-    ) -> Result<(Self, BindEnforcementMode), BpfLoaderError> {
-        let require_lsm = bpf_lsm_active();
-        let bpf = Self::load_and_attach_inner(cgroup, require_lsm)?;
-        let mode = bpf.enforcement_mode;
-        Ok((bpf, mode))
+    ) -> Result<Self, BpfLoaderError> {
+        Self::attach(objects, cgroup, bpf_lsm_active(), false)
     }
 
-    fn load_and_attach_inner(cgroup: &Path, attach_lsm: bool) -> Result<Self, BpfLoaderError> {
-        let mut ebpf = Ebpf::load(SOCKBRIDGE_EBPF_BYTES)?;
+    fn attach(
+        objects: BpfObjects<'_>,
+        cgroup: &Path,
+        attach_lsm: bool,
+        require_unix_connect: bool,
+    ) -> Result<Self, BpfLoaderError> {
+        let mut ebpf = Ebpf::load(objects.programs)?;
         let btf = Btf::from_sys_fs()?;
         let cgroup_file = File::open(cgroup).map_err(|source| BpfLoaderError::Cgroup {
             path: cgroup.display().to_string(),
@@ -182,9 +226,65 @@ impl SockbridgeBpf {
             .map_err(program_err("sb_unix_release"))?;
         fentry.attach().map_err(program_err("sb_unix_release"))?;
 
+        let unix_connect = match UnixConnect::attach(objects.unix_connect, &btf, &cgroup_file) {
+            Ok(attached) => Some(attached),
+            Err(UnixConnectError::MissingKernelFunction(_)) if !require_unix_connect => None,
+            Err(error) => return Err(error.into()),
+        };
+
         Ok(Self {
             ebpf,
             enforcement_mode,
+            unix_connect,
+        })
+    }
+
+    /// Whether `cgroup/connect_unix` is attached, so that [`Self::redirect_unix_connect`] works.
+    pub const fn unix_connect_attached(&self) -> bool {
+        self.unix_connect.is_some()
+    }
+
+    /// Makes a `connect(2)` to the guest socket of `plan` reach its bridge socket, for processes that sit directly in the cgroup directory `cgroup`, itself inside the attached one. Other names and other cgroups are untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`BpfLoaderError::UnixConnectUnavailable`] when the program is not attached.
+    pub fn redirect_unix_connect(
+        &mut self,
+        cgroup: &Path,
+        plan: &WaypipePlan,
+    ) -> Result<(), BpfLoaderError> {
+        let key = Self::rewrite_key(cgroup, plan)?;
+        let target = plan.to_bpf_sun_path_buf()?;
+        self.unix_connect
+            .as_mut()
+            .ok_or(BpfLoaderError::UnixConnectUnavailable)?
+            .redirect(&key, &target)?;
+        Ok(())
+    }
+
+    /// Undoes [`Self::redirect_unix_connect`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::redirect_unix_connect`], and when there is no such redirect.
+    pub fn remove_unix_redirect(
+        &mut self,
+        cgroup: &Path,
+        plan: &WaypipePlan,
+    ) -> Result<(), BpfLoaderError> {
+        let key = Self::rewrite_key(cgroup, plan)?;
+        self.unix_connect
+            .as_mut()
+            .ok_or(BpfLoaderError::UnixConnectUnavailable)?
+            .remove(&key)?;
+        Ok(())
+    }
+
+    fn rewrite_key(cgroup: &Path, plan: &WaypipePlan) -> Result<UnixRewriteKey, BpfLoaderError> {
+        Ok(UnixRewriteKey {
+            cgroup_id: cgroup_id(cgroup)?,
+            sun_path: plan.guest_sun_path_buf()?,
         })
     }
 
@@ -221,13 +321,7 @@ impl SockbridgeBpf {
     /// to a `bind(2)` on that port from any other cgroup when
     /// [`Self::enforcement_mode`] is [`BindEnforcementMode::BpfLsmSocketBind`].
     pub fn reserve_port(&mut self, port: u16, owner: &Path) -> Result<(), BpfLoaderError> {
-        // The cgroup id the BPF helper reports is the inode number of the cgroup directory.
-        let cgroup_id = std::fs::metadata(owner)
-            .map_err(|source| BpfLoaderError::Cgroup {
-                path: owner.display().to_string(),
-                source,
-            })?
-            .ino();
+        let cgroup_id = cgroup_id(owner)?;
         let map = self
             .ebpf
             .map_mut("RESERVED_PORTS")
