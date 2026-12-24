@@ -7,8 +7,9 @@ repository = "https://github.com/ExaDev/sockbridge"
 description = "Shared #[repr(C)] map layouts between the sockbridge eBPF programs and the userspace loader"
 
 [features]
-# Implements `aya::Pod` for the map types so userspace can read and write them.
-user = ["dep:aya"]
+# On Linux: implements `aya::Pod` for the map types so userspace can read and write them, and adds the `bpf(2)` calls that `aya` lacks.
+user = ["dep:aya", "dep:libc"]
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 aya = { version = "0.16", optional = true, default-features = false }
+libc = { version = "0.2", optional = true }

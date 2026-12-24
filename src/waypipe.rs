@@ -168,34 +168,25 @@ impl WaypipePlan {
         Ok(())
     }
 
-    /// Encodes `bridge_sun_path` into the `#[repr(C)]` [`SunPathBuf`] layout consumed by the
-    /// `sockbridge-unix-connect` `UNIX_REWRITE` eBPF map.
+    /// Encodes `bridge_sun_path` as the `sockbridge-unix-connect` program passes it to the kernel.
     pub fn to_bpf_sun_path_buf(&self) -> Result<SunPathBuf, WaypipeError> {
-        Self::validate_sun_path(
-            "bridge",
-            &self.bridge_sun_path,
-            self.abstract_ns,
-            LINUX_SUN_PATH_LEN,
-        )?;
-        let mut buf = SunPathBuf {
-            path: [0; SUN_PATH_LEN],
-            len: 0,
-        };
-        let bytes = self.bridge_sun_path.as_bytes();
-        if self.abstract_ns {
-            if bytes.first() == Some(&0) {
-                buf.path[..bytes.len()].copy_from_slice(bytes);
-                buf.len = bytes.len() as u32;
-            } else {
-                buf.path[0] = 0;
-                buf.path[1..1 + bytes.len()].copy_from_slice(bytes);
-                buf.len = (bytes.len() + 1) as u32;
-            }
+        self.encode("bridge", &self.bridge_sun_path)
+    }
+
+    /// Encodes `guest_sun_path` as the `sockbridge-unix-connect` program reads it from a `connect(2)`.
+    pub fn guest_sun_path_buf(&self) -> Result<SunPathBuf, WaypipeError> {
+        self.encode("guest", &self.guest_sun_path)
+    }
+
+    /// Canonical `sun_path` bytes of `path`, with the leading NUL that an abstract name may leave out.
+    fn encode(&self, field: &'static str, path: &str) -> Result<SunPathBuf, WaypipeError> {
+        Self::validate_sun_path(field, path, self.abstract_ns, LINUX_SUN_PATH_LEN)?;
+        let encoded = if self.abstract_ns && !path.starts_with('\0') {
+            SunPathBuf::new(format!("\0{path}").as_bytes())
         } else {
-            buf.path[..bytes.len()].copy_from_slice(bytes);
-            buf.len = bytes.len() as u32;
-        }
-        Ok(buf)
+            SunPathBuf::new(path.as_bytes())
+        };
+        encoded.ok_or(WaypipeError::EmptyPath { field })
     }
 
     /// Returns shell-free `waypipe` command arguments for this plan.

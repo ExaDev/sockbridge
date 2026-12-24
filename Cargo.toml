@@ -17,9 +17,10 @@ debug = 2
 codegen-units = 1
 
 [features]
-# Builds the BPF programs (nightly `rustc`, `rust-src` and `bpf-linker` required) and enables the
-# Linux loader that attaches them.
-ebpf = ["dep:aya", "sockbridge-common/user"]
+# Linux loader that attaches BPF objects its caller supplies. Builds with the stable toolchain.
+loader = ["dep:aya", "dep:aya-obj", "dep:object", "sockbridge-common/user"]
+# Builds the BPF objects and embeds them for the loader. Needs `bpf-linker` and the nightly toolchain of `sockbridge-ebpf/rust-toolchain.toml`.
+ebpf = ["loader"]
 
 [dependencies]
 fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "e4e5fed798f39067b3932e4fd40f9ec4c35182a1" }
@@ -29,7 +30,12 @@ blake3 = "1.5"
 serde = { version = "1", features = ["derive"] }
 sockbridge-common = { path = "sockbridge-common" }
 thiserror = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 aya = { version = "0.16", optional = true }
+# `aya` returns the kernel BTF as this type but does not re-export the kinds it is searched by.
+aya-obj = { version = "0.6", optional = true }
+object = { version = "0.40", optional = true, default-features = false, features = ["elf", "read_core", "std"] }
 
 [build-dependencies]
 anyhow = "1"

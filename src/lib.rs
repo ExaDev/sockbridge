@@ -7,11 +7,13 @@
 //! - Dual-stack `::` `v6only=0/1`, `port=0`, `SO_REUSEPORT`, `fexit/unix_bind`, `waypipe` `sun_path` rewrite
 //! - `NETLINK_SOCK_DIAG` restore & causal CRDT endpoint replication over [`RouteTableSync`]
 
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "loader", target_os = "linux"))]
 pub mod bpf_loader;
 pub mod conflict;
 pub mod crdt;
 pub mod ebpf_model;
+#[cfg(all(feature = "loader", target_os = "linux"))]
+mod unix_connect;
 pub mod waypipe;
 
 use std::collections::BTreeMap;
@@ -24,11 +26,13 @@ use fabric_traits::{
     EndpointTuple, FabricError, FabricResult, ListenerState, LoopbackScope, RouteTableSync,
 };
 
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
-pub use bpf_loader::{BpfLoaderError, SockbridgeBpf, UnixBpfEvent};
+#[cfg(all(feature = "loader", target_os = "linux"))]
+pub use bpf_loader::{BpfLoaderError, BpfObjects, SockbridgeBpf, UnixBpfEvent};
 pub use conflict::{BindConflictEnforcer, BindEnforcementMode, FourSocketSentinelBinding};
 pub use crdt::{CrdtClock, CrdtListenerRecord, EndpointCrdt};
 pub use ebpf_model::{EbpfHookError, SkStorageEntry, SockDiagRecord, SockStorageTracker};
+#[cfg(all(feature = "loader", target_os = "linux"))]
+pub use unix_connect::UnixConnectError;
 pub use waypipe::{WaypipeError, WaypipePlan, WaypipeRole};
 
 /// Crate revision aligned with Milestone M12 (B6: compiled `aya-ebpf` programs and `waypipe` wiring).

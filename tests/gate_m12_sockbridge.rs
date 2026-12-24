@@ -463,15 +463,17 @@ mod ebpf_tests {
     use std::fs;
     use std::io::ErrorKind;
     use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-    use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr as UnixSocketAddr, UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use sockbridge::bpf_loader::{
-        bpf_lsm_active, BpfLoaderError, SockbridgeBpf, UnixBpfEvent, SOCKBRIDGE_EBPF_BYTES,
-        SOCKBRIDGE_UNIX_CONNECT_BYTES,
+        bpf_lsm_active, BpfLoaderError, BpfObjects, SockbridgeBpf, UnixBpfEvent,
+        SOCKBRIDGE_EBPF_BYTES, SOCKBRIDGE_UNIX_CONNECT_BYTES,
     };
-    use sockbridge::BindEnforcementMode;
+    use sockbridge::{BindEnforcementMode, WaypipePlan, WaypipeRole};
 
     struct ParsedElf {
         e_type: u16,
@@ -653,6 +655,7 @@ mod ebpf_tests {
         for sym in [
             "sb_connect_unix",
             "UNIX_REWRITE",
+            "bpf_cast_to_kern_ctx",
             "bpf_sock_addr_set_sun_path",
         ] {
             assert!(
@@ -678,6 +681,110 @@ mod ebpf_tests {
                 .unwrap_or_else(|e| panic!("failed to create temp cgroup {}: {e}", path.display()));
             Self(path)
         }
+    }
+
+    /// Names the socket that [`connect_to_the_named_socket`] connects to; a leading `@` stands for the NUL of an abstract name.
+    const CONNECT_TO: &str = "SOCKBRIDGE_TEST_CONNECT_TO";
+
+    fn socket_addr(name: &str) -> UnixSocketAddr {
+        match name.strip_prefix('@') {
+            Some(name) => UnixSocketAddr::from_abstract_name(name),
+            None => UnixSocketAddr::from_pathname(name),
+        }
+        .unwrap()
+    }
+
+    /// Runs in the process that [`connects_from`] starts, never on its own.
+    #[test]
+    #[ignore = "helper process of the live test"]
+    fn connect_to_the_named_socket() {
+        if let Ok(name) = std::env::var(CONNECT_TO) {
+            UnixStream::connect_addr(&socket_addr(&name)).unwrap();
+        }
+    }
+
+    /// Whether a process sitting in `cgroup` can connect to the `AF_UNIX` socket `name`.
+    fn connects_from(cgroup: &Path, name: &str) -> bool {
+        let output = Command::new("sh")
+            .args(["-c", "echo $$ > \"$0\" && exec \"$@\""])
+            .arg(cgroup.join("cgroup.procs"))
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "ebpf_tests::connect_to_the_named_socket",
+            ])
+            .env(CONNECT_TO, name)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.contains("running 1 test"),
+            "the helper process did not run: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.status.success()
+    }
+
+    /// `AF_UNIX` names are redirected per name and per cgroup, for pathname and abstract sockets.
+    fn check_unix_redirects(bpf: &mut SockbridgeBpf, cgroup: &TempCgroup) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let unique = format!("sockbridge-test-{}", std::process::id());
+        for (guest, bridge, other, abstract_ns) in [
+            (path("guest"), path("bridge"), path("other"), false),
+            (
+                format!("{unique}-guest"),
+                format!("{unique}-bridge"),
+                format!("{unique}-other"),
+                true,
+            ),
+        ] {
+            let plan = WaypipePlan::new(WaypipeRole::Client, &guest, &bridge, abstract_ns).unwrap();
+            let named = |name: &str| {
+                if abstract_ns {
+                    format!("@{name}")
+                } else {
+                    name.to_owned()
+                }
+            };
+            let listen = |name: &str| UnixListener::bind_addr(&socket_addr(&named(name))).unwrap();
+            let bridge_listener = listen(&bridge);
+            let other_listener = listen(&other);
+            for listener in [&bridge_listener, &other_listener] {
+                listener.set_nonblocking(true).unwrap();
+            }
+            let guest = named(&guest);
+
+            assert!(
+                !connects_from(&cgroup.0, &guest),
+                "nothing is redirected yet"
+            );
+            bpf.redirect_unix_connect(&cgroup.0, &plan).unwrap();
+            assert!(connects_from(&cgroup.0, &guest), "{guest} is redirected");
+            bridge_listener
+                .accept()
+                .expect("the bridge must receive the redirected connection");
+
+            assert!(connects_from(&cgroup.0, &named(&other)));
+            other_listener
+                .accept()
+                .expect("another name must keep its own listener");
+            assert_eq!(
+                bridge_listener.accept().unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+
+            let nested = cgroup.0.join("nested");
+            fs::create_dir(&nested).unwrap();
+            let nested_connects = connects_from(&nested, &guest);
+            fs::remove_dir(&nested).unwrap();
+            assert!(!nested_connects, "another cgroup must not be redirected");
+
+            bpf.remove_unix_redirect(&cgroup.0, &plan).unwrap();
+            assert!(!connects_from(&cgroup.0, &guest), "the redirect is removed");
+        }
+        eprintln!("live AF_UNIX redirect verified for pathname and abstract names");
     }
 
     impl Drop for TempCgroup {
@@ -709,7 +816,7 @@ mod ebpf_tests {
         let port = probe_sock.local_addr().unwrap().port();
         drop(probe_sock);
 
-        let mut bpf = match SockbridgeBpf::load_and_attach(&cgroup.0) {
+        let mut bpf = match SockbridgeBpf::load_and_attach(BpfObjects::embedded(), &cgroup.0) {
             Ok(mut attached) => {
                 assert_eq!(
                     attached.enforcement_mode(),
@@ -730,7 +837,7 @@ mod ebpf_tests {
                         Ok(sock) => {
                             drop(sock);
                             eprintln!(
-                                "NOTE: all 8 BPF programs loaded and attached on this kernel, \
+                                "NOTE: all BPF programs loaded and attached on this kernel, \
                                  but lsm/socket_bind did NOT block foreign bind on port {port} \
                                  because 'bpf' is not active in /sys/kernel/security/lsm ({})",
                                 lsm_list.trim()
@@ -753,7 +860,7 @@ mod ebpf_tests {
             Err(strict_err) => {
                 assert!(
                     !lsm_active,
-                    "expected full 8-program attach with bpf LSM active, got: {strict_err}"
+                    "expected every program to attach with bpf LSM active, got: {strict_err}"
                 );
                 eprintln!(
                     "strict load_and_attach failed as expected without bpf LSM: {strict_err}"
@@ -769,9 +876,13 @@ mod ebpf_tests {
                     "expected sb_socket_bind failure, got: {strict_err}"
                 );
 
-                let (mut attached, mode) = SockbridgeBpf::load_and_attach_with_fallback(&cgroup.0)
-                    .expect("non-LSM 7-program attach failed");
-                assert_eq!(mode, BindEnforcementMode::FourSocketSentinel);
+                let mut attached =
+                    SockbridgeBpf::load_and_attach_with_fallback(BpfObjects::embedded(), &cgroup.0)
+                        .expect("attaching without the BPF LSM failed");
+                assert_eq!(
+                    attached.enforcement_mode(),
+                    BindEnforcementMode::FourSocketSentinel
+                );
                 attached
                     .reserve_port(port, &cgroup.0)
                     .expect("reserve_port map write failed");
@@ -788,6 +899,12 @@ mod ebpf_tests {
             0
         );
         assert_eq!(bpf.established_sock_count().unwrap(), 0);
+
+        assert!(
+            bpf.unix_connect_attached(),
+            "cgroup/connect_unix needs Linux 6.7 or later"
+        );
+        check_unix_redirects(&mut bpf, &cgroup);
 
         // Verify system-wide fexit/unix_bind and fentry/unix_release emit ringbuf events.
         let tmp = tempfile::tempdir().unwrap();

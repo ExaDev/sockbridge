@@ -4,8 +4,14 @@
 //! Every type has no implicit padding, so a map value read from the kernel is exactly the bytes the
 //! program wrote.
 
-/// `sizeof(sockaddr_un.sun_path)`.
-pub const SUN_PATH_LEN: usize = 108;
+#[cfg(all(feature = "user", target_os = "linux"))]
+extern crate std;
+
+mod sun_path;
+#[cfg(all(feature = "user", target_os = "linux"))]
+pub mod sys;
+
+pub use sun_path::{SunPathBuf, UnixRewriteKey, SUN_PATH_LEN};
 
 /// IP protocol number for TCP.
 pub const PROTO_TCP: u8 = 6;
@@ -61,25 +67,14 @@ pub struct UnixEvent {
     pub tail: [u8; 4],
 }
 
-/// Value of the `UNIX_REWRITE` map: the path `connect(2)` is redirected to.
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct SunPathBuf {
-    /// NUL-padded `sun_path` bytes.
-    pub path: [u8; SUN_PATH_LEN],
-    /// Number of meaningful bytes in `path`.
-    pub len: u32,
-}
-
 const _: () = {
-    assert!(core::mem::size_of::<SockState>() == 8);
-    assert!(core::mem::size_of::<UnixEvent>() == 128);
-    assert!(core::mem::size_of::<SunPathBuf>() == 112);
+    assert!(size_of::<SockState>() == 8);
+    assert!(size_of::<UnixEvent>() == 128);
 };
 
-#[cfg(feature = "user")]
+#[cfg(all(feature = "user", target_os = "linux"))]
 mod user {
-    use super::{SockState, SunPathBuf, UnixEvent};
+    use super::{SockState, SunPathBuf, UnixEvent, UnixRewriteKey};
 
     // SAFETY: each type is `#[repr(C)]`, `Copy`, built only from integers and byte arrays, and the
     // assertions above pin their sizes to the sum of their fields, so there is no padding and every
@@ -89,4 +84,6 @@ mod user {
     unsafe impl aya::Pod for UnixEvent {}
     // SAFETY: as above.
     unsafe impl aya::Pod for SunPathBuf {}
+    // SAFETY: as above.
+    unsafe impl aya::Pod for UnixRewriteKey {}
 }
