@@ -33,6 +33,16 @@ jobs:
       - run: cargo clippy --workspace --exclude sockbridge-ebpf --all-targets -- -D warnings
       - run: cargo test --workspace --exclude sockbridge-ebpf
 
+  # The loader on its own takes the BPF objects from its caller, so it needs neither the nightly toolchain nor `bpf-linker`, and this job installs neither.
+  loader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --workspace --exclude sockbridge-ebpf --features loader --all-targets -- -D warnings
+      - run: cargo test --workspace --exclude sockbridge-ebpf --features loader
+
   # Builds the BPF objects, then loads and attaches them: once on the runner's own kernel, which boots without the BPF LSM, and once in a virtual machine that boots the same kernel with it.
   ebpf:
     runs-on: ubuntu-latest
@@ -57,8 +67,8 @@ jobs:
           tar --extract --file "$asset"
           echo "$dir" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --features ebpf --all-targets -- -D warnings
-      - run: cargo test --features ebpf
+      - run: cargo clippy --workspace --exclude sockbridge-ebpf --features ebpf --all-targets -- -D warnings
+      - run: cargo test --workspace --exclude sockbridge-ebpf --features ebpf
       - name: Describe the kernel of the runner
         run: |
           uname -r
