@@ -161,7 +161,7 @@ mod unix_tests {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::thread;
 
-    use fabric_schema::identity::HostId;
+    use fabric_schema::identity::{HostId, MemberId};
     use fabric_traits::{FabricError, LoopbackScope};
     use sockbridge::{
         BindEnforcementMode, LocalRouteTableSync, SockbridgeController, WaypipeError, WaypipePlan,
@@ -398,6 +398,7 @@ mod unix_tests {
 
         let ctrl = SockbridgeController::new(
             host(7),
+            MemberId([7; 32]),
             LocalRouteTableSync::default(),
             BindEnforcementMode::FourSocketSentinel,
         );
