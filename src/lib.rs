@@ -27,7 +27,7 @@ use fabric_traits::{
 };
 
 #[cfg(all(feature = "loader", target_os = "linux"))]
-pub use bpf_loader::{BpfLoaderError, BpfObjects, SockbridgeBpf, UnixBpfEvent};
+pub use bpf_loader::{BindOwner, BpfLoaderError, BpfObjects, SockbridgeBpf, UnixBpfEvent};
 pub use conflict::{BindConflictEnforcer, BindEnforcementMode, FourSocketSentinelBinding};
 pub use crdt::{CrdtClock, CrdtListenerRecord, EndpointCrdt};
 pub use ebpf_model::{EbpfHookError, SkStorageEntry, SockDiagRecord, SockStorageTracker};

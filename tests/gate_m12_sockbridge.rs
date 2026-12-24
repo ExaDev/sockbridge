@@ -2,7 +2,7 @@
 //! - Cross-OS bind / `-EADDRINUSE` 4-sentinel conflict matrix (model + real `socket2` OS sockets)
 //! - `AF_UNIX` & `waypipe` cross-OS forwarding validation (Linux 108B & macOS 104B limits + live relay)
 //! - Pure-Rust `aya-ebpf` ELF64 structural validation (`sockbridge-ebpf` & `sockbridge-unix-connect`)
-//! - `#[ignore]` live Linux kernel BPF load/attach/`reserve_port` test gated by `FABRIC_LIVE_BPF=1`
+//! - `#[ignore]` live Linux kernel BPF load/attach/enforcement test gated by `FABRIC_LIVE_BPF=1`
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -466,11 +466,12 @@ mod ebpf_tests {
     use std::os::linux::net::SocketAddrExt as _;
     use std::os::unix::net::{SocketAddr as UnixSocketAddr, UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Output};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use fabric_traits::EndpointTuple;
     use sockbridge::bpf_loader::{
-        bpf_lsm_active, BpfLoaderError, BpfObjects, SockbridgeBpf, UnixBpfEvent,
+        bpf_lsm_active, BindOwner, BpfLoaderError, BpfObjects, SockbridgeBpf, UnixBpfEvent,
         SOCKBRIDGE_EBPF_BYTES, SOCKBRIDGE_UNIX_CONNECT_BYTES,
     };
     use sockbridge::{BindEnforcementMode, WaypipePlan, WaypipeRole};
@@ -629,7 +630,7 @@ mod ebpf_tests {
             "SK_STATE",
             "LISTEN_COUNT",
             "COUNTERS",
-            "RESERVED_PORTS",
+            "RESERVED_BINDS",
             "EVENTS",
         ] {
             assert!(
@@ -703,27 +704,160 @@ mod ebpf_tests {
         }
     }
 
-    /// Whether a process sitting in `cgroup` can connect to the `AF_UNIX` socket `name`.
-    fn connects_from(cgroup: &Path, name: &str) -> bool {
+    /// Runs the ignored test `helper` of this binary in a process that sits in `cgroup`, with `variable` set to `value`.
+    fn run_in_cgroup(cgroup: &Path, helper: &str, variable: &str, value: &str) -> Output {
         let output = Command::new("sh")
             .args(["-c", "echo $$ > \"$0\" && exec \"$@\""])
             .arg(cgroup.join("cgroup.procs"))
             .arg(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "ebpf_tests::connect_to_the_named_socket",
-            ])
-            .env(CONNECT_TO, name)
+            .args(["--ignored", "--nocapture", "--exact"])
+            .arg(format!("ebpf_tests::{helper}"))
+            .env(variable, value)
             .output()
             .unwrap();
-        let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(
-            stdout.contains("running 1 test"),
-            "the helper process did not run: {stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "{helper} did not run: {output:?}"
         );
-        output.status.success()
+        output
+    }
+
+    /// Whether a process sitting in `cgroup` can connect to the `AF_UNIX` socket `name`.
+    fn connects_from(cgroup: &Path, name: &str) -> bool {
+        run_in_cgroup(cgroup, "connect_to_the_named_socket", CONNECT_TO, name)
+            .status
+            .success()
+    }
+
+    /// Describes the socket that [`bind_the_described_socket`] binds: protocol, address with port, `IPV6_V6ONLY` and `SO_REUSEPORT`, separated by spaces.
+    const BIND: &str = "SOCKBRIDGE_TEST_BIND";
+    const BIND_RESULT: &str = "bind result: ";
+
+    /// Runs in the process that [`binds_from`] starts, never on its own.
+    #[test]
+    #[ignore = "helper process of the live test"]
+    fn bind_the_described_socket() {
+        let Ok(described) = std::env::var(BIND) else {
+            return;
+        };
+        let fields: Vec<&str> = described.split(' ').collect();
+        let [protocol, addr, v6only, reuseport] = fields[..] else {
+            panic!("malformed {described}");
+        };
+        let addr: SocketAddr = addr.parse().unwrap();
+        let kind = match protocol {
+            "tcp" => socket2::Type::STREAM,
+            _ => socket2::Type::DGRAM,
+        };
+        let socket = socket2::Socket::new(socket2::Domain::for_address(addr), kind, None).unwrap();
+        if addr.is_ipv6() {
+            socket.set_only_v6(v6only == "true").unwrap();
+        }
+        socket.set_reuse_port(reuseport == "true").unwrap();
+        match socket.bind(&addr.into()) {
+            Ok(()) => println!("{BIND_RESULT}bound"),
+            Err(error) => println!("{BIND_RESULT}{:?}", error.kind()),
+        }
+    }
+
+    /// Whether a process sitting in `cgroup` can bind the socket. Any failure other than `EADDRINUSE` panics.
+    fn binds_from(
+        cgroup: &Path,
+        protocol: &str,
+        addr: SocketAddr,
+        v6only: bool,
+        reuseport: bool,
+    ) -> bool {
+        let described = format!("{protocol} {addr} {v6only} {reuseport}");
+        let output = run_in_cgroup(cgroup, "bind_the_described_socket", BIND, &described);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        // The test harness prints the name of the test on the same line first.
+        let result = stdout
+            .lines()
+            .find_map(|line| Some(line.split_once(BIND_RESULT)?.1));
+        match result {
+            Some("bound") => true,
+            Some("AddrInUse") => false,
+            _ => panic!("binding {described}: {stdout}"),
+        }
+    }
+
+    /// `sb_socket_bind` refuses exactly the binds that conflict with a reservation of somebody else.
+    fn check_bind_reservations(bpf: &mut SockbridgeBpf, cgroup: &TempCgroup, enforced: bool) {
+        let owner = cgroup.0.join("owner");
+        let other = cgroup.0.join("other");
+        fs::create_dir(&owner).unwrap();
+        fs::create_dir(&other).unwrap();
+        let free = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+
+        // Reserved address, `IPV6_V6ONLY` and `SO_REUSEPORT`; the same for the attempted bind; whether they conflict.
+        for (held, held_v6only, held_reuse, attempt, v6only, reuse, conflict) in [
+            ("127.0.0.1", false, false, "127.0.0.1", false, false, true),
+            ("127.0.0.1", false, false, "127.0.0.2", false, false, false),
+            ("127.0.0.1", false, false, "0.0.0.0", false, false, true),
+            ("127.0.0.1", false, false, "::1", false, false, false),
+            ("127.0.0.1", false, false, "::", false, false, true),
+            ("127.0.0.1", false, false, "::", true, false, false),
+            (
+                "127.0.0.1",
+                false,
+                false,
+                "::ffff:127.0.0.1",
+                false,
+                false,
+                true,
+            ),
+            ("::1", false, false, "::1", false, false, true),
+            ("::1", false, false, "::", true, false, true),
+            ("::1", false, false, "0.0.0.0", false, false, false),
+            ("::", false, false, "127.0.0.1", false, false, true),
+            ("::", true, false, "127.0.0.1", false, false, false),
+            ("::", true, false, "::1", false, false, true),
+            ("127.0.0.1", false, true, "127.0.0.1", false, true, false),
+            ("127.0.0.1", false, true, "127.0.0.1", false, false, true),
+            ("127.0.0.1", false, false, "127.0.0.1", false, true, true),
+        ] {
+            let reserved = EndpointTuple::Ip {
+                ip: held.parse().unwrap(),
+                port,
+                protocol: "tcp".into(),
+                v6only: held_v6only,
+            };
+            let addr = SocketAddr::new(attempt.parse().unwrap(), port);
+            let case = format!(
+                "{held} ({held_v6only}, {held_reuse}) against {attempt} ({v6only}, {reuse})"
+            );
+            let mut check = |by: BindOwner<'_>, allowed_to_owner: bool| {
+                bpf.reserve_bind(by, &reserved, held_reuse).unwrap();
+                assert_eq!(
+                    binds_from(&other, "tcp", addr, v6only, reuse),
+                    !(conflict && enforced),
+                    "{case}, reserved by {by:?}"
+                );
+                assert_eq!(
+                    binds_from(&owner, "tcp", addr, v6only, reuse),
+                    allowed_to_owner || !(conflict && enforced),
+                    "{case}, reserved by {by:?}, from the owner"
+                );
+                assert!(
+                    binds_from(&other, "udp", addr, v6only, reuse),
+                    "{case}: a TCP reservation leaves UDP alone"
+                );
+                bpf.release_bind(by, &reserved, held_reuse).unwrap();
+                assert!(
+                    binds_from(&other, "tcp", addr, v6only, reuse),
+                    "{case}: released"
+                );
+            };
+            check(BindOwner::Cgroup(&owner), true);
+            check(BindOwner::Elsewhere, false);
+        }
+
+        fs::remove_dir(&owner).unwrap();
+        fs::remove_dir(&other).unwrap();
+        eprintln!("live bind reservations verified with enforcement {enforced}");
     }
 
     /// `AF_UNIX` names are redirected per name and per cgroup, for pathname and abstract sockets.
@@ -795,7 +929,7 @@ mod ebpf_tests {
 
     #[test]
     #[ignore = "requires Linux root/CAP_BPF+CAP_NET_ADMIN and FABRIC_LIVE_BPF=1"]
-    fn gate_m12_live_linux_bpf_load_attach_and_reserve_port() {
+    fn gate_m12_live_linux_bpf_load_attach_and_enforcement() {
         if std::env::var("FABRIC_LIVE_BPF").as_deref() != Ok("1") {
             eprintln!("skipping live BPF test: set FABRIC_LIVE_BPF=1");
             return;
@@ -812,71 +946,18 @@ mod ebpf_tests {
         assert!(btf_present, "/sys/kernel/btf/vmlinux is required");
 
         let cgroup = TempCgroup::create();
-        let probe_sock = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-        let port = probe_sock.local_addr().unwrap().port();
-        drop(probe_sock);
-
         let mut bpf = match SockbridgeBpf::load_and_attach(BpfObjects::embedded(), &cgroup.0) {
-            Ok(mut attached) => {
+            Ok(attached) => {
+                assert!(lsm_active);
                 assert_eq!(
                     attached.enforcement_mode(),
                     BindEnforcementMode::BpfLsmSocketBind
                 );
                 attached
-                    .reserve_port(port, &cgroup.0)
-                    .expect("reserve_port failed");
-                let bind_res = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
-                if lsm_active {
-                    let err = bind_res.expect_err(
-                        "foreign cgroup bind must fail with EADDRINUSE when bpf LSM is active",
-                    );
-                    assert_eq!(err.kind(), ErrorKind::AddrInUse);
-                    eprintln!("live LSM enforcement verified: foreign bind returned EADDRINUSE");
-                } else {
-                    match bind_res {
-                        Ok(sock) => {
-                            drop(sock);
-                            eprintln!(
-                                "NOTE: all BPF programs loaded and attached on this kernel, \
-                                 but lsm/socket_bind did NOT block foreign bind on port {port} \
-                                 because 'bpf' is not active in /sys/kernel/security/lsm ({})",
-                                lsm_list.trim()
-                            );
-                        }
-                        Err(err) if err.kind() == ErrorKind::AddrInUse => {
-                            eprintln!(
-                                "UNEXPECTED: foreign bind on port {port} returned EADDRINUSE even \
-                                 without 'bpf' in /sys/kernel/security/lsm"
-                            );
-                        }
-                        Err(err) => panic!("unexpected bind error on port {port}: {err}"),
-                    }
-                }
-                attached.release_port(port).expect("release_port failed");
-                let _ok = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
-                    .expect("bind must succeed after release_port");
-                attached
             }
-            Err(strict_err) => {
-                assert!(
-                    !lsm_active,
-                    "expected every program to attach with bpf LSM active, got: {strict_err}"
-                );
-                eprintln!(
-                    "strict load_and_attach failed as expected without bpf LSM: {strict_err}"
-                );
-                assert!(
-                    matches!(
-                        strict_err,
-                        BpfLoaderError::Program {
-                            name: "sb_socket_bind",
-                            ..
-                        }
-                    ),
-                    "expected sb_socket_bind failure, got: {strict_err}"
-                );
-
-                let mut attached =
+            Err(BpfLoaderError::BpfLsmInactive) => {
+                assert!(!lsm_active);
+                let attached =
                     SockbridgeBpf::load_and_attach_with_fallback(BpfObjects::embedded(), &cgroup.0)
                         .expect("attaching without the BPF LSM failed");
                 assert_eq!(
@@ -884,20 +965,11 @@ mod ebpf_tests {
                     BindEnforcementMode::FourSocketSentinel
                 );
                 attached
-                    .reserve_port(port, &cgroup.0)
-                    .expect("reserve_port map write failed");
-                attached
-                    .release_port(port)
-                    .expect("release_port map delete failed");
-                attached
             }
+            Err(error) => panic!("loading and attaching: {error}"),
         };
 
-        assert_eq!(
-            bpf.active_listen_count(sockbridge_common::PROTO_TCP, port)
-                .unwrap(),
-            0
-        );
+        check_bind_reservations(&mut bpf, &cgroup, lsm_active);
         assert_eq!(bpf.established_sock_count().unwrap(), 0);
 
         assert!(
