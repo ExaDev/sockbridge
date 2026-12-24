@@ -465,6 +465,7 @@ mod unix_tests {
 
 #[cfg(all(feature = "ebpf", target_os = "linux"))]
 mod ebpf_tests {
+    use std::collections::BTreeMap;
     use std::ffi::CStr;
     use std::fs;
     use std::io::ErrorKind;
@@ -480,7 +481,10 @@ mod ebpf_tests {
         bpf_lsm_active, BindOwner, BpfLoaderError, BpfObjects, SockbridgeBpf, UnixBpfEvent,
         SOCKBRIDGE_EBPF_BYTES, SOCKBRIDGE_UNIX_CONNECT_BYTES,
     };
-    use sockbridge::{BindEnforcementMode, UnixSocketKind, WaypipePlan, WaypipeRole};
+    use sockbridge::{
+        BindEnforcementMode, LoopbackBridge, PeerDialer, RouteError, UnixSocketKind, WaypipePlan,
+        WaypipeRole,
+    };
 
     struct ParsedElf {
         e_type: u16,
@@ -714,9 +718,21 @@ mod ebpf_tests {
 
     /// Runs the ignored test `helper` of this binary in a process that sits in `cgroup`, with `variable` set to `value`.
     fn run_in_cgroup(cgroup: &Path, helper: &str, variable: &str, value: &str) -> Output {
+        run_in_cgroup_through(&[], cgroup, helper, variable, value)
+    }
+
+    /// As [`run_in_cgroup`], with the command that runs this binary prefixed with `launcher`.
+    fn run_in_cgroup_through(
+        launcher: &[&str],
+        cgroup: &Path,
+        helper: &str,
+        variable: &str,
+        value: &str,
+    ) -> Output {
         let output = Command::new("sh")
             .args(["-c", "echo $$ > \"$0\" && exec \"$@\""])
             .arg(cgroup.join("cgroup.procs"))
+            .args(launcher)
             .arg(std::env::current_exe().unwrap())
             .args(["--ignored", "--nocapture", "--exact"])
             .arg(format!("ebpf_tests::{helper}"))
@@ -777,8 +793,17 @@ mod ebpf_tests {
         reuseport: bool,
     ) -> bool {
         let described = format!("{protocol} {addr} {v6only} {reuseport}");
-        let output = run_in_cgroup(cgroup, "bind_the_described_socket", BIND, &described);
-        let stdout = String::from_utf8(output.stdout).unwrap();
+        bind_result(&run_in_cgroup(
+            cgroup,
+            "bind_the_described_socket",
+            BIND,
+            &described,
+        ))
+    }
+
+    /// Reads what [`bind_the_described_socket`] printed: whether it could bind. Any failure other than `EADDRINUSE` panics.
+    fn bind_result(output: &Output) -> bool {
+        let stdout = String::from_utf8_lossy(&output.stdout);
         // The test harness prints the name of the test on the same line first.
         let result = stdout
             .lines()
@@ -786,7 +811,7 @@ mod ebpf_tests {
         match result {
             Some("bound") => true,
             Some("AddrInUse") => false,
-            _ => panic!("binding {described}: {stdout}"),
+            _ => panic!("binding: {output:?}"),
         }
     }
 
@@ -987,6 +1012,80 @@ mod ebpf_tests {
         check_unix_redirects(&mut bpf, &cgroup);
 
         check_unix_events(&mut bpf);
+        check_bridge_reservations(bpf, &cgroup, lsm_active);
+    }
+
+    /// Dialer of a bridge whose routes are never used.
+    struct Unreachable;
+
+    impl PeerDialer for Unreachable {
+        type Peer = ();
+        type Stream = UnixStream;
+
+        fn dial(&self, (): &(), _: SocketAddr) -> std::io::Result<UnixStream> {
+            Err(ErrorKind::HostUnreachable.into())
+        }
+    }
+
+    /// The guest bridge keeps its addresses from processes in another network namespace, where only the BPF program stands in their way.
+    fn check_bridge_reservations(bpf: SockbridgeBpf, cgroup: &TempCgroup, enforced: bool) {
+        let own = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let own = Path::new("/sys/fs/cgroup").join(own.trim_end().strip_prefix("0::/").unwrap());
+        let mode = bpf.enforcement_mode();
+        let mut bridge = LoopbackBridge::with_dataplane(Unreachable, bpf, own.clone());
+        let free = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let binds_in_other_namespace = || {
+            let wildcard = SocketAddr::from((Ipv4Addr::UNSPECIFIED, addr.port()));
+            let described = format!("tcp {wildcard} false false");
+            let unshare = ["unshare", "--net"];
+            let helper = "bind_the_described_socket";
+            bind_result(&run_in_cgroup_through(
+                &unshare, &cgroup.0, helper, BIND, &described,
+            ))
+        };
+
+        assert!(binds_in_other_namespace());
+        let errors = bridge.set_routes(BTreeMap::from([(addr, ())]));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(bridge.status().routes, [addr]);
+        assert_eq!(bridge.status().enforcement, Some(mode));
+        assert_eq!(binds_in_other_namespace(), !enforced);
+
+        // A reservation that is gone cannot be released, which leaves the route as it was for another attempt.
+        let endpoint = EndpointTuple::Ip {
+            ip: addr.ip(),
+            port: addr.port(),
+            protocol: "tcp".into(),
+            v6only: false,
+        };
+        let programs = bridge.dataplane().unwrap();
+        programs
+            .release_bind(BindOwner::Cgroup(&own), &endpoint, false)
+            .unwrap();
+        let errors = bridge.set_routes(BTreeMap::new());
+        assert!(
+            matches!(errors[..], [RouteError { addr: failed, .. }] if failed == addr),
+            "{errors:?}"
+        );
+        assert_eq!(bridge.status().routes, [addr]);
+        let programs = bridge.dataplane().unwrap();
+        programs
+            .reserve_bind(BindOwner::Cgroup(&own), &endpoint, false)
+            .unwrap();
+        let errors = bridge.set_routes(BTreeMap::new());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(binds_in_other_namespace());
+        assert_eq!(
+            bridge
+                .dataplane()
+                .unwrap()
+                .established_sock_count()
+                .unwrap(),
+            0
+        );
+        eprintln!("live guest bridge reservations verified with enforcement {enforced}");
     }
 
     /// Every bind, successful `listen(2)` and release of an `AF_UNIX` socket is reported in order, with the kind of the socket and its exact name.
