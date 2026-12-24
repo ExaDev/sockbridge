@@ -7,12 +7,14 @@ use std::path::Path;
 use crate::conflict::BindEnforcementMode;
 use crate::unix_connect::{UnixConnect, UnixConnectError};
 use crate::waypipe::{WaypipeError, WaypipePlan};
-use aya::maps::{HashMap, PerCpuArray, RingBuf};
+use aya::maps::{HashMap, MapData, MapError, PerCpuArray, RingBuf};
 use aya::programs::{CgroupAttachMode, CgroupSock, CgroupSockopt, FEntry, FExit, Lsm, SockOps};
 use aya::{Btf, Ebpf, EbpfError};
+use fabric_traits::EndpointTuple;
 use sockbridge_common::{
-    SockState, UnixEvent, UnixRewriteKey, COUNTER_ESTABLISHED, COUNTER_SLOTS, LISTEN_SLOTS,
-    PROTO_UDP,
+    BindKey, BoundAddr, ReservedBind, ReservedBinds, SockState, UnixEvent, UnixRewriteKey,
+    COUNTER_ESTABLISHED, COUNTER_SLOTS, LISTEN_SLOTS, OWNER_ELSEWHERE, PROTO_TCP, PROTO_UDP,
+    RESERVED_BINDS_PER_PORT,
 };
 use thiserror::Error;
 
@@ -76,6 +78,14 @@ pub enum BpfLoaderError {
     UnixConnect(#[from] UnixConnectError),
     #[error("the unix connect program is not attached, because the kernel predates Linux 6.7")]
     UnixConnectUnavailable,
+    #[error("`bpf` is not in the active `lsm=` list, so bind reservations would not be enforced")]
+    BpfLsmInactive,
+    #[error("only a TCP or UDP address with a port can be reserved, not {0:?}")]
+    UnsupportedEndpoint(EndpointTuple),
+    #[error("no room to reserve {0:?}: its port already holds {RESERVED_BINDS_PER_PORT} binds")]
+    PortFull(EndpointTuple),
+    #[error("{0:?} is not reserved by this owner with this SO_REUSEPORT")]
+    NotReserved(EndpointTuple),
     #[error("cgroup {path}: {source}")]
     Cgroup {
         path: String,
@@ -104,6 +114,64 @@ pub fn bpf_lsm_active() -> bool {
     std::fs::read_to_string("/sys/kernel/security/lsm")
         .map(|s| s.split(',').any(|lsm| lsm.trim() == "bpf"))
         .unwrap_or(false)
+}
+
+/// Who may bind a reserved address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindOwner<'a> {
+    /// Processes that sit directly in this cgroup directory.
+    Cgroup(&'a Path),
+    /// A listener on another host, so nobody here.
+    Elsewhere,
+}
+
+const RESERVED_BINDS: &str = "RESERVED_BINDS";
+
+fn held(
+    map: &HashMap<&mut MapData, BindKey, ReservedBinds>,
+    key: &BindKey,
+) -> Result<ReservedBinds, BpfLoaderError> {
+    match map.get(key, 0) {
+        Ok(reserved) => Ok(reserved),
+        Err(MapError::KeyNotFound) => Ok(ReservedBinds::default()),
+        Err(source) => Err(map_err(RESERVED_BINDS)(source)),
+    }
+}
+
+fn reservation(
+    owner: BindOwner<'_>,
+    endpoint: &EndpointTuple,
+    so_reuseport: bool,
+) -> Result<(BindKey, ReservedBind), BpfLoaderError> {
+    let unsupported = || BpfLoaderError::UnsupportedEndpoint(endpoint.clone());
+    let EndpointTuple::Ip {
+        ip,
+        port,
+        protocol,
+        v6only,
+    } = endpoint
+    else {
+        return Err(unsupported());
+    };
+    let proto = match protocol.as_str() {
+        "tcp" => PROTO_TCP,
+        "udp" => PROTO_UDP,
+        _ => return Err(unsupported()),
+    };
+    if *port == 0 {
+        return Err(unsupported());
+    }
+    let owner = match owner {
+        BindOwner::Cgroup(path) => cgroup_id(path)?,
+        BindOwner::Elsewhere => OWNER_ELSEWHERE,
+    };
+    Ok((
+        BindKey::new(proto, *port),
+        ReservedBind {
+            owner,
+            bound: BoundAddr::new(*ip, *v6only, so_reuseport),
+        },
+    ))
 }
 
 /// The id `bpf_get_current_cgroup_id` reports for a process in the cgroup directory `path`, which is its inode number.
@@ -154,6 +222,10 @@ impl SockbridgeBpf {
         attach_lsm: bool,
         require_unix_connect: bool,
     ) -> Result<Self, BpfLoaderError> {
+        // The program would attach without the LSM too, but nothing would call it.
+        if attach_lsm && !bpf_lsm_active() {
+            return Err(BpfLoaderError::BpfLsmInactive);
+        }
         let mut ebpf = Ebpf::load(objects.programs)?;
         let btf = Btf::from_sys_fs()?;
         let cgroup_file = File::open(cgroup).map_err(|source| BpfLoaderError::Cgroup {
@@ -317,37 +389,65 @@ impl SockbridgeBpf {
         self.per_cpu_sum("COUNTERS", COUNTER_ESTABLISHED)
     }
 
-    /// Reserves `port` for the cgroup directory `owner`: `sb_socket_bind` then returns `-EADDRINUSE`
-    /// to a `bind(2)` on that port from any other cgroup when
-    /// [`Self::enforcement_mode`] is [`BindEnforcementMode::BpfLsmSocketBind`].
-    pub fn reserve_port(&mut self, port: u16, owner: &Path) -> Result<(), BpfLoaderError> {
-        let cgroup_id = cgroup_id(owner)?;
-        let map = self
-            .ebpf
-            .map_mut("RESERVED_PORTS")
-            .ok_or(BpfLoaderError::Missing {
-                kind: "map",
-                name: "RESERVED_PORTS",
-            })?;
-        let mut ports: HashMap<_, u16, u64> =
-            HashMap::try_from(map).map_err(map_err("RESERVED_PORTS"))?;
-        ports
-            .insert(&port, &cgroup_id, 0)
-            .map_err(map_err("RESERVED_PORTS"))
+    /// Reserves `endpoint` for `owner`: `sb_socket_bind` then returns `-EADDRINUSE` to a conflicting `bind(2)` by anyone else, when [`Self::enforcement_mode`] is [`BindEnforcementMode::BpfLsmSocketBind`]. Reserving the same again changes nothing.
+    ///
+    /// A bind conflicts when its address overlaps (a wildcard covers its family, and a `::` without `IPV6_V6ONLY` covers IPv4 as well) unless both it and `so_reuseport` have `SO_REUSEPORT` set. The options of the binding socket are known only when it sits in the attached cgroup; elsewhere both count as off.
+    ///
+    /// # Errors
+    ///
+    /// [`BpfLoaderError::UnsupportedEndpoint`] for an endpoint that is not TCP or UDP or has port 0, and [`BpfLoaderError::PortFull`] when the port already holds [`RESERVED_BINDS_PER_PORT`] reservations.
+    pub fn reserve_bind(
+        &mut self,
+        owner: BindOwner<'_>,
+        endpoint: &EndpointTuple,
+        so_reuseport: bool,
+    ) -> Result<(), BpfLoaderError> {
+        let (key, bind) = reservation(owner, endpoint, so_reuseport)?;
+        let mut map = self.reserved_binds()?;
+        let mut reserved = held(&map, &key)?;
+        if !reserved.insert(bind) {
+            return Err(BpfLoaderError::PortFull(endpoint.clone()));
+        }
+        map.insert(&key, &reserved, 0)
+            .map_err(map_err(RESERVED_BINDS))
     }
 
-    /// Removes the reservation made by [`Self::reserve_port`].
-    pub fn release_port(&mut self, port: u16) -> Result<(), BpfLoaderError> {
+    /// Undoes [`Self::reserve_bind`] with the same arguments.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::reserve_bind`], and [`BpfLoaderError::NotReserved`] when there is no such reservation.
+    pub fn release_bind(
+        &mut self,
+        owner: BindOwner<'_>,
+        endpoint: &EndpointTuple,
+        so_reuseport: bool,
+    ) -> Result<(), BpfLoaderError> {
+        let (key, bind) = reservation(owner, endpoint, so_reuseport)?;
+        let mut map = self.reserved_binds()?;
+        let mut reserved = held(&map, &key)?;
+        if !reserved.remove(&bind) {
+            return Err(BpfLoaderError::NotReserved(endpoint.clone()));
+        }
+        if reserved.as_slice().is_empty() {
+            map.remove(&key).map_err(map_err(RESERVED_BINDS))
+        } else {
+            map.insert(&key, &reserved, 0)
+                .map_err(map_err(RESERVED_BINDS))
+        }
+    }
+
+    fn reserved_binds(
+        &mut self,
+    ) -> Result<HashMap<&mut MapData, BindKey, ReservedBinds>, BpfLoaderError> {
         let map = self
             .ebpf
-            .map_mut("RESERVED_PORTS")
+            .map_mut(RESERVED_BINDS)
             .ok_or(BpfLoaderError::Missing {
                 kind: "map",
-                name: "RESERVED_PORTS",
+                name: RESERVED_BINDS,
             })?;
-        let mut ports: HashMap<_, u16, u64> =
-            HashMap::try_from(map).map_err(map_err("RESERVED_PORTS"))?;
-        ports.remove(&port).map_err(map_err("RESERVED_PORTS"))
+        HashMap::try_from(map).map_err(map_err(RESERVED_BINDS))
     }
 
     /// Drains the `AF_UNIX` events the tracing programs queued since the last call.

@@ -8,7 +8,7 @@
 //! | `sb_setsockopt` | `cgroup/setsockopt` | caches `SO_REUSEPORT`, `SO_REUSEADDR` and `IPV6_V6ONLY` into `SK_STATE` |
 //! | `sb_post_bind4`, `sb_post_bind6` | `cgroup/post_bind4`, `cgroup/post_bind6` | UDP `POST_BIND` registers a listener |
 //! | `sb_sock_release` | `cgroup/sock_release` | `INET_SOCK_RELEASE` unregisters a listener or established socket |
-//! | `sb_socket_bind` | `lsm/socket_bind` | returns `-EADDRINUSE` for a port reserved by another cgroup |
+//! | `sb_socket_bind` | `lsm/socket_bind` | returns `-EADDRINUSE` for an address reserved by another cgroup or host, honouring the address family, `IPV6_V6ONLY` and `SO_REUSEPORT` |
 //! | `sb_unix_bind`, `sb_unix_release` | `fexit/unix_bind`, `fentry/unix_release` | `AF_UNIX` bind and release events on a ring buffer |
 //! | `sb_connect_unix` | `cgroup/connect_unix` | `bpf_sock_addr_set_sun_path` redirect for `waypipe` display sockets |
 
@@ -30,13 +30,24 @@ use aya_ebpf::{
     },
 };
 use sockbridge_common::{
-    SockState, UnixEvent, COUNTER_ESTABLISHED, COUNTER_SLOTS, LISTEN_SLOTS, PROTO_TCP, PROTO_UDP,
-    SUN_PATH_LEN, UNIX_EVENT_BOUND, UNIX_EVENT_RELEASED,
+    BindKey, BoundAddr, ReservedBinds, SockState, UnixEvent, AF_INET, AF_INET6,
+    COUNTER_ESTABLISHED, COUNTER_SLOTS, LISTEN_SLOTS, PROTO_TCP, PROTO_UDP, SUN_PATH_LEN,
+    UNIX_EVENT_BOUND, UNIX_EVENT_RELEASED,
 };
 
 const EADDRINUSE: i32 = 98;
-const AF_INET: u16 = 2;
-const AF_INET6: u16 = 10;
+const AF_UNSPEC: u16 = 0;
+/// `offsetof(struct sockaddr_in, sin_addr)`.
+const SIN_ADDR: usize = 4;
+/// `sizeof(struct sockaddr_in)`, the least length the kernel accepts for an IPv4 bind.
+const SOCKADDR_IN_LEN: i32 = 16;
+/// `offsetof(struct sockaddr_in6, sin6_addr)`.
+const SIN6_ADDR: usize = 8;
+/// `SIN6_LEN_RFC2133`, the least length the kernel accepts for an IPv6 bind.
+const SOCKADDR_IN6_LEN: i32 = 24;
+
+const SOCK_STREAM: i16 = 1;
+const SOCK_DGRAM: i16 = 2;
 
 const SOL_SOCKET: i32 = 1;
 const SO_REUSEADDR: i32 = 2;
@@ -66,9 +77,19 @@ static LISTEN_COUNT: PerCpuArray<i32, { LISTEN_SLOTS as usize }> = PerCpuArray::
 #[btf_map]
 static COUNTERS: PerCpuArray<i32, { COUNTER_SLOTS as usize }> = PerCpuArray::new();
 
-/// Ports reserved for one cgroup by the userspace `BindConflictEnforcer`: `port -> cgroup id`.
+/// Addresses that userspace reserves for a cgroup or knows to be held on another host.
 #[btf_map]
-static RESERVED_PORTS: HashMap<u16, u64, 4096> = HashMap::new();
+static RESERVED_BINDS: HashMap<BindKey, ReservedBinds, 4096> = HashMap::new();
+
+/// Leading fields of the kernel's `struct socket`. The verifier checks each load against the kernel's own BTF, so a layout that moved is refused at load time.
+#[repr(C)]
+struct Socket {
+    state: u32,
+    kind: i16,
+    flags: u64,
+    file: *mut c_void,
+    sk: *mut c_void,
+}
 
 /// `AF_UNIX` bind and release events for the userspace `SockStorageTracker`.
 #[btf_map]
@@ -77,7 +98,7 @@ static EVENTS: RingBuf<UnixEvent, 262144> = RingBuf::new();
 /// `bpf_sk_storage_get` needs the map pointer; `SkStorage::as_ptr` is crate-private, and the static's
 /// address is exactly what the loader relocates to the map.
 #[inline(always)]
-unsafe fn state_for(sk: *mut bpf_sock, create: bool) -> *mut SockState {
+unsafe fn state_for<T>(sk: *mut T, create: bool) -> *mut SockState {
     let flags = if create {
         u64::from(BPF_SK_STORAGE_GET_F_CREATE)
     } else {
@@ -237,20 +258,53 @@ pub fn sb_socket_bind(ctx: LsmContext) -> i32 {
         if previous != 0 {
             return previous;
         }
-        let address: *const u8 = ctx.arg(1);
-        let family = match bpf_probe_read_kernel(address.cast::<u16>()) {
-            Ok(family) => family,
-            Err(_) => return 0,
+        let sock: *const Socket = ctx.arg(0);
+        // A stream or datagram socket of another transport has its own ports, yet is held to the TCP or UDP reservations: telling them apart takes `sk_protocol`, whose offset varies between kernels.
+        let proto = match (*sock).kind {
+            SOCK_STREAM => PROTO_TCP,
+            SOCK_DGRAM => PROTO_UDP,
+            _ => return 0,
         };
-        if family != AF_INET && family != AF_INET6 {
+        let sk = (*sock).sk;
+        if sk.is_null() {
             return 0;
         }
-        let port = match bpf_probe_read_kernel(address.add(2).cast::<u16>()) {
-            Ok(port) => u16::from_be(port),
-            Err(_) => return 0,
+        let address: *const u8 = ctx.arg(1);
+        let address_len: i32 = ctx.arg(2);
+        let Ok([family, port]) = bpf_probe_read_kernel(address.cast::<[u16; 2]>()) else {
+            return 0;
         };
-        if let Some(owner) = RESERVED_PORTS.get_ptr(&port) {
-            if *owner != bpf_get_current_cgroup_id() {
+        let port = u16::from_be(port);
+        if port == 0 {
+            // The kernel picks a free port after this hook.
+            return 0;
+        }
+        // Without an entry neither option was set in a tracked cgroup, so both have their default.
+        let state = state_for(sk, false);
+        let (v6only, so_reuseport) = if state.is_null() {
+            (false, false)
+        } else {
+            ((*state).ipv6_v6only != 0, (*state).so_reuseport != 0)
+        };
+        let bound = if family == AF_INET6 as u16 && address_len >= SOCKADDR_IN6_LEN {
+            match bpf_probe_read_kernel(address.add(SIN6_ADDR).cast::<[u64; 2]>()) {
+                Ok(addr) => BoundAddr::v6(addr, v6only, so_reuseport),
+                Err(_) => return 0,
+            }
+        } else if (family == AF_INET as u16 || family == AF_UNSPEC)
+            && address_len >= SOCKADDR_IN_LEN
+        {
+            match bpf_probe_read_kernel(address.add(SIN_ADDR).cast::<u32>()) {
+                // The kernel takes `AF_UNSPEC` for `AF_INET` only with the wildcard address.
+                Ok(addr) if family == AF_UNSPEC && addr != 0 => return 0,
+                Ok(addr) => BoundAddr::v4(addr, so_reuseport),
+                Err(_) => return 0,
+            }
+        } else {
+            return 0;
+        };
+        if let Some(reserved) = RESERVED_BINDS.get_ptr(&BindKey::new(proto, port)) {
+            if (*reserved).blocks(bpf_get_current_cgroup_id(), &bound) {
                 return -EADDRINUSE;
             }
         }

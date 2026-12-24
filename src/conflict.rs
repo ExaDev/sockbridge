@@ -1,7 +1,7 @@
 //! Bind conflict enforcement (`lsm/socket_bind` primary vs 4-socket sentinels) covering:
 //! - Dual-stack IPv6 `::` (`IPV6_V6ONLY = 0` blocks `0.0.0.0`/`127.0.0.1` vs `v6only = 1` separation)
 //! - Ephemeral `port = 0` allocation
-//! - `SO_REUSEPORT` co-resident bindings
+//! - `SO_REUSEPORT`, which two binds of one address share only when both set it
 //! - `LoopbackScope::{Isolated, MeshShared}` enforcement
 
 use std::collections::BTreeMap;
@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use fabric_schema::identity::EntityId;
 use fabric_traits::{EndpointTuple, FabricError, FabricResult, LoopbackScope};
 use serde::{Deserialize, Serialize};
+use sockbridge_common::BoundAddr;
 use thiserror::Error;
 
 /// Enforcement backend used for cross-container/local port conflict exclusion (`-EADDRINUSE`).
@@ -137,15 +138,14 @@ impl BindConflictEnforcer {
                 continue;
             }
 
-            if Self::endpoints_conflict(&existing.tuple, &resolved) {
-                let same_owner_reuse =
-                    existing.entity_id == entity_id && existing.so_reuseport && so_reuseport;
-                if !same_owner_reuse {
-                    return Err(FabricError::AddrInUse(format!(
-                        "-EADDRINUSE ({:?}): {:?} conflicts with {:?}",
-                        self.mode, resolved, existing.tuple
-                    )));
-                }
+            if Self::endpoints_conflict(
+                (&existing.tuple, existing.so_reuseport),
+                (&resolved, so_reuseport),
+            ) {
+                return Err(FabricError::AddrInUse(format!(
+                    "-EADDRINUSE ({:?}): {:?} conflicts with {:?}",
+                    self.mode, resolved, existing.tuple
+                )));
             }
         }
 
@@ -192,7 +192,11 @@ impl BindConflictEnforcer {
         ))
     }
 
-    fn endpoints_conflict(a: &EndpointTuple, b: &EndpointTuple) -> bool {
+    /// Whether two endpoints cannot be bound at once, by the rule `sb_socket_bind` applies ([`BoundAddr::conflicts_with`]).
+    fn endpoints_conflict(
+        (a, a_reuseport): (&EndpointTuple, bool),
+        (b, b_reuseport): (&EndpointTuple, bool),
+    ) -> bool {
         match (a, b) {
             (
                 EndpointTuple::Unix {
@@ -221,24 +225,13 @@ impl BindConflictEnforcer {
                 if port1 != port2 || proto1 != proto2 {
                     return false;
                 }
-                Self::ips_overlap(*ip1, *v6_1, *ip2, *v6_2)
+                BoundAddr::new(*ip1, *v6_1, a_reuseport).conflicts_with(&BoundAddr::new(
+                    *ip2,
+                    *v6_2,
+                    b_reuseport,
+                ))
             }
             _ => false,
-        }
-    }
-
-    /// Dual-stack `::` rule:
-    /// - `::` with `v6only = false` overlaps ALL IPv4 (`0.0.0.0`, `127.0.0.1`) AND ALL IPv6!
-    /// - `::` with `v6only = true` overlaps ONLY IPv6 addresses, allowing independent IPv4 bind!
-    fn ips_overlap(ip1: IpAddr, v6only1: bool, ip2: IpAddr, v6only2: bool) -> bool {
-        if ip1 == ip2 {
-            return true;
-        }
-        match (ip1, ip2) {
-            (IpAddr::V6(a), IpAddr::V4(_)) => a.is_unspecified() && !v6only1,
-            (IpAddr::V4(_), IpAddr::V6(b)) => b.is_unspecified() && !v6only2,
-            (IpAddr::V6(a), IpAddr::V6(b)) => a.is_unspecified() || b.is_unspecified(),
-            (IpAddr::V4(a), IpAddr::V4(b)) => a.is_unspecified() || b.is_unspecified(),
         }
     }
 

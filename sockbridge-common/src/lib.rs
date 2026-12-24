@@ -7,10 +7,15 @@
 #[cfg(all(feature = "user", target_os = "linux"))]
 extern crate std;
 
+mod bind;
 mod sun_path;
 #[cfg(all(feature = "user", target_os = "linux"))]
 pub mod sys;
 
+pub use bind::{
+    BindKey, BoundAddr, ReservedBind, ReservedBinds, AF_INET, AF_INET6, OWNER_ELSEWHERE,
+    RESERVED_BINDS_PER_PORT,
+};
 pub use sun_path::{SunPathBuf, UnixRewriteKey, SUN_PATH_LEN};
 
 /// IP protocol number for TCP.
@@ -74,7 +79,7 @@ const _: () = {
 
 #[cfg(all(feature = "user", target_os = "linux"))]
 mod user {
-    use super::{SockState, SunPathBuf, UnixEvent, UnixRewriteKey};
+    use super::{BindKey, ReservedBinds, SockState, SunPathBuf, UnixEvent, UnixRewriteKey};
 
     // SAFETY: each type is `#[repr(C)]`, `Copy`, built only from integers and byte arrays, and the
     // assertions above pin their sizes to the sum of their fields, so there is no padding and every
@@ -86,4 +91,8 @@ mod user {
     unsafe impl aya::Pod for SunPathBuf {}
     // SAFETY: as above.
     unsafe impl aya::Pod for UnixRewriteKey {}
+    // SAFETY: as above.
+    unsafe impl aya::Pod for BindKey {}
+    // SAFETY: as above.
+    unsafe impl aya::Pod for ReservedBinds {}
 }
