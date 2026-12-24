@@ -5,13 +5,14 @@
 //! - `BPF_MAP_TYPE_SK_STORAGE` (`is_registered_listener`, `active_listen_count`, `established_sock_count`)
 //! - `lsm/socket_bind` (`CONFIG_BPF_LSM=y`) and 4-socket sentinel `-EADDRINUSE` conflict exclusion
 //! - Dual-stack `::` `v6only=0/1`, `port=0`, `SO_REUSEPORT`, `fexit/unix_bind`, `waypipe` `sun_path` rewrite
-//! - `NETLINK_SOCK_DIAG` restore & causal CRDT endpoint replication over [`RouteTableSync`]
+//! - `NETLINK_SOCK_DIAG` restore & causal CRDT endpoint replication over [`RouteTableSync`], where an address bound on several hosts converges on the listener with the lowest `member_id`
 
 #[cfg(all(feature = "loader", target_os = "linux"))]
 pub mod bpf_loader;
 pub mod conflict;
 pub mod crdt;
 pub mod ebpf_model;
+mod telemetry;
 #[cfg(all(feature = "loader", target_os = "linux"))]
 mod unix_connect;
 pub mod waypipe;
@@ -21,7 +22,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use fabric_schema::identity::{EntityId, HostId};
+use fabric_schema::identity::{EntityId, HostId, MemberId};
 use fabric_traits::{
     EndpointTuple, FabricError, FabricResult, ListenerState, LoopbackScope, RouteTableSync,
 };
@@ -29,8 +30,9 @@ use fabric_traits::{
 #[cfg(all(feature = "loader", target_os = "linux"))]
 pub use bpf_loader::{BindOwner, BpfLoaderError, BpfObjects, SockbridgeBpf, UnixBpfEvent};
 pub use conflict::{BindConflictEnforcer, BindEnforcementMode, FourSocketSentinelBinding};
-pub use crdt::{CrdtClock, CrdtListenerRecord, EndpointCrdt};
+pub use crdt::{BindConflict, BoundListener, CrdtClock, CrdtListenerRecord, EndpointCrdt};
 pub use ebpf_model::{EbpfHookError, SkStorageEntry, SockDiagRecord, SockStorageTracker};
+pub use telemetry::{BIND_CONFLICTS_METRIC, BIND_CONFLICT_SPAN};
 #[cfg(all(feature = "loader", target_os = "linux"))]
 pub use unix_connect::UnixConnectError;
 pub use waypipe::{WaypipeError, WaypipePlan, WaypipeRole};
@@ -42,33 +44,191 @@ pub const CONTRACT_REVISION: &str = "m12-sockbridge-b6";
 #[derive(Debug)]
 pub struct SockbridgeController<S: RouteTableSync> {
     local_host: HostId,
+    member_id: MemberId,
     sync: S,
     tracker: Arc<Mutex<SockStorageTracker>>,
     enforcer: Arc<Mutex<BindConflictEnforcer>>,
     crdt: Arc<Mutex<EndpointCrdt>>,
     seq: Arc<Mutex<u64>>,
+    /// Conflicts whose loser has had its route withdrawn and that telemetry has counted.
+    settled: Arc<Mutex<Vec<BindConflict>>>,
 }
 
 impl<S: RouteTableSync> SockbridgeController<S> {
-    pub fn new(local_host: HostId, sync: S, mode: BindEnforcementMode) -> Self {
+    /// `member_id` is the identity under which this host contests addresses with the other hosts of the session.
+    pub fn new(
+        local_host: HostId,
+        member_id: MemberId,
+        sync: S,
+        mode: BindEnforcementMode,
+    ) -> Self {
         Self {
             local_host,
+            member_id,
             sync,
             tracker: Arc::new(Mutex::new(SockStorageTracker::default())),
             enforcer: Arc::new(Mutex::new(BindConflictEnforcer::new(mode))),
             crdt: Arc::new(Mutex::new(EndpointCrdt::default())),
             seq: Arc::new(Mutex::new(1)),
+            settled: Arc::default(),
         }
     }
 
+    /// A sequence number above every one this host has used or seen, so that a write after a merge or a restart is the newest.
     fn next_seq(&self) -> FabricResult<u64> {
-        let mut s = self
+        let seen = self.lock_crdt()?.latest_seq();
+        let mut next = self
             .seq
             .lock()
             .map_err(|_| FabricError::InvalidState("seq lock poisoned".into()))?;
-        let val = *s;
-        *s = s.saturating_add(1);
-        Ok(val)
+        let seq = (*next).max(seen + 1);
+        *next = seq + 1;
+        Ok(seq)
+    }
+
+    /// Writes a listener of this host to the replica, and to the route table when the listener has the route.
+    async fn publish_listener(
+        &self,
+        listener: ListenerState,
+        so_reuseport: bool,
+    ) -> FabricResult<()> {
+        let live = listener.listen_refcount > 0;
+        // A listener that lost its address has no route to update. The entry under its entity and endpoint may then be that of the winner.
+        let writes_route = {
+            let crdt = self.lock_crdt()?;
+            let convergence = crdt.converge();
+            let same = |record: &CrdtListenerRecord| {
+                record.state.entity_id == listener.entity_id
+                    && record.state.endpoint == listener.endpoint
+            };
+            let lost = convergence
+                .unrouted
+                .iter()
+                .any(|(loser, _)| loser.member_id == self.member_id && same(loser));
+            let routed_elsewhere = convergence
+                .routed
+                .iter()
+                .any(|record| record.member_id != self.member_id && same(record));
+            !(lost && live) && !routed_elsewhere
+        };
+        if writes_route {
+            self.sync.set_listen_refcount(listener.clone()).await?;
+        }
+        let seq = self.next_seq()?;
+        self.lock_crdt()?.apply(CrdtListenerRecord {
+            clock: CrdtClock {
+                seq,
+                host_id: self.local_host,
+            },
+            member_id: self.member_id,
+            so_reuseport,
+            state: listener,
+            tombstone: !live,
+        });
+        Ok(())
+    }
+
+    fn lock_crdt(&self) -> FabricResult<std::sync::MutexGuard<'_, EndpointCrdt>> {
+        self.crdt
+            .lock()
+            .map_err(|_| FabricError::InvalidState("crdt lock poisoned".into()))
+    }
+
+    fn lock_settled(&self) -> FabricResult<std::sync::MutexGuard<'_, Vec<BindConflict>>> {
+        self.settled
+            .lock()
+            .map_err(|_| FabricError::InvalidState("settled conflicts lock poisoned".into()))
+    }
+
+    /// Merges the replica of another host and settles what it changes: a listener of this host that lost its address gives up its route, one whose winner is gone gets its route back, and later binds here are checked against the listeners elsewhere.
+    ///
+    /// Returns the conflicts that this merge brought to light, each of which is also counted under [`BIND_CONFLICTS_METRIC`] and described in a [`BIND_CONFLICT_SPAN`] span. Every host reports a conflict it sees, whichever hosts it is between.
+    ///
+    /// # Errors
+    ///
+    /// When the route table refuses a change. The merge itself stands, and the next call tries the change again.
+    pub async fn merge_replica(&self, remote: &EndpointCrdt) -> FabricResult<Vec<BindConflict>> {
+        let replicated = {
+            let mut crdt = self.lock_crdt()?;
+            crdt.merge(remote);
+            crdt.live()
+                .filter(|record| {
+                    record.member_id != self.member_id
+                        && record.state.loopback_scope == LoopbackScope::MeshShared
+                })
+                .map(|record| (record.state.endpoint.clone(), record.so_reuseport))
+                .collect()
+        };
+        self.enforcer
+            .lock()
+            .map_err(|_| FabricError::InvalidState("enforcer lock poisoned".into()))?
+            .set_replicated(replicated);
+        self.settle_conflicts().await
+    }
+
+    /// Conflicts in the merged replica, by ascending `member_id` of the loser.
+    pub fn bind_conflicts(&self) -> FabricResult<Vec<BindConflict>> {
+        Ok(self.lock_crdt()?.bind_conflicts())
+    }
+
+    /// Brings routes and telemetry in line with the conflicts of the replica and returns the new ones.
+    async fn settle_conflicts(&self) -> FabricResult<Vec<BindConflict>> {
+        let (conflicts, routed) = {
+            let crdt = self.lock_crdt()?;
+            let routed: Vec<_> = crdt
+                .converge()
+                .routed
+                .into_iter()
+                .map(|record| (record.member_id, record.state.clone()))
+                .collect();
+            (crdt.bind_conflicts(), routed)
+        };
+        let ended: Vec<_> = self
+            .lock_settled()?
+            .iter()
+            .filter(|settled| !conflicts.contains(settled))
+            .cloned()
+            .collect();
+        for conflict in ended {
+            let loser = &conflict.loser;
+            let regained = routed.iter().find(|(member_id, state)| {
+                loser.member_id == self.member_id
+                    && *member_id == self.member_id
+                    && state.entity_id == loser.entity_id
+                    && state.endpoint == loser.endpoint
+            });
+            if let Some((_, state)) = regained {
+                self.sync.set_listen_refcount(state.clone()).await?;
+            }
+            self.lock_settled()?.retain(|settled| *settled != conflict);
+        }
+
+        let mut reported = Vec::new();
+        for conflict in conflicts {
+            if self.lock_settled()?.contains(&conflict) {
+                continue;
+            }
+            let loser = &conflict.loser;
+            // A route is named by entity and endpoint alone, so when both are the winner's too the route is the winner's to keep.
+            let shared_with_winner = routed.iter().any(|(_, state)| {
+                state.entity_id == loser.entity_id && state.endpoint == loser.endpoint
+            });
+            if loser.member_id == self.member_id && !shared_with_winner {
+                self.sync
+                    .invalidate_rejected(loser.entity_id, loser.endpoint.clone())
+                    .await?;
+            }
+            {
+                let mut settled = self.lock_settled()?;
+                if settled.contains(&conflict) {
+                    continue;
+                }
+                settled.push(conflict.clone());
+            }
+            telemetry::report_bind_conflict(&conflict);
+            reported.push(conflict);
+        }
+        Ok(reported)
     }
 
     /// Handle a guest/container TCP bind+listen sequence end-to-end across eBPF `SK_STORAGE`,
@@ -121,11 +281,7 @@ impl<S: RouteTableSync> SockbridgeController<S> {
             is_registered_listener: true,
             loopback_scope: scope,
         };
-        self.sync.set_listen_refcount(listener.clone()).await?;
-        let seq = self.next_seq()?;
-        if let Ok(mut c) = self.crdt.lock() {
-            c.apply_local(self.local_host, seq, listener, false);
-        }
+        self.publish_listener(listener, so_reuseport).await?;
         Ok((published, count))
     }
 
@@ -142,14 +298,17 @@ impl<S: RouteTableSync> SockbridgeController<S> {
     /// Close or `shutdown(2)` socket cookie cleanly, decrementing `listen_refcount` (`2 -> 1 -> 0`)
     /// only when it was a registered listener, and publishing tombstone when `0`.
     pub async fn release_socket(&self, sock_cookie: u64) -> FabricResult<Option<u32>> {
-        let res = {
+        let released = {
             let mut tr = self
                 .tracker
                 .lock()
                 .map_err(|_| FabricError::InvalidState("tracker lock poisoned".into()))?;
-            tr.on_sock_close_or_release(sock_cookie)
+            let options = tr
+                .get_entry(sock_cookie)
+                .map(|entry| (entry.loopback_scope, entry.so_reuseport));
+            options.zip(tr.on_sock_close_or_release(sock_cookie))
         };
-        let Some((entity_id, ep, new_cnt)) = res else {
+        let Some(((loopback_scope, so_reuseport), (entity_id, ep, new_cnt))) = released else {
             return Ok(None);
         };
         if new_cnt == 0 {
@@ -162,13 +321,10 @@ impl<S: RouteTableSync> SockbridgeController<S> {
             endpoint: ep,
             listen_refcount: new_cnt,
             is_registered_listener: new_cnt > 0,
-            loopback_scope: LoopbackScope::MeshShared,
+            loopback_scope,
         };
-        self.sync.set_listen_refcount(listener.clone()).await?;
-        let seq = self.next_seq()?;
-        if let Ok(mut c) = self.crdt.lock() {
-            c.apply_local(self.local_host, seq, listener, new_cnt == 0);
-        }
+        self.publish_listener(listener, so_reuseport).await?;
+        self.settle_conflicts().await?;
         Ok(Some(new_cnt))
     }
 
@@ -213,11 +369,7 @@ impl<S: RouteTableSync> SockbridgeController<S> {
             is_registered_listener: true,
             loopback_scope: scope,
         };
-        self.sync.set_listen_refcount(listener.clone()).await?;
-        let seq = self.next_seq()?;
-        if let Ok(mut c) = self.crdt.lock() {
-            c.apply_local(self.local_host, seq, listener, false);
-        }
+        self.publish_listener(listener, false).await?;
         Ok(cnt)
     }
 
@@ -228,29 +380,32 @@ impl<S: RouteTableSync> SockbridgeController<S> {
             .unwrap_or_else(|_| guest_sun_path.to_string())
     }
 
-    /// Hydrate eBPF/tracker state via one-shot `NETLINK_SOCK_DIAG` after VM restore / `template-ready`.
+    /// Hydrate eBPF/tracker state via one-shot `NETLINK_SOCK_DIAG` after VM restore / `template-ready`, and publish the listeners found, which the kernel holds already.
     pub async fn restore_from_sock_diag(&self, records: &[SockDiagRecord]) -> FabricResult<()> {
-        {
-            let mut tr = self
-                .tracker
+        self.tracker
+            .lock()
+            .map_err(|_| FabricError::InvalidState("tracker lock poisoned".into()))?
+            .hydrate_from_sock_diag(records);
+        for rec in records.iter().filter(|rec| rec.is_listening) {
+            self.enforcer
                 .lock()
-                .map_err(|_| FabricError::InvalidState("tracker lock poisoned".into()))?;
-            tr.hydrate_from_sock_diag(records);
-        }
-        for rec in records {
-            if rec.is_listening {
-                let mut enf = self
-                    .enforcer
-                    .lock()
-                    .map_err(|_| FabricError::InvalidState("enforcer lock poisoned".into()))?;
-                let _ = enf.try_bind(
+                .map_err(|_| FabricError::InvalidState("enforcer lock poisoned".into()))?
+                .hold(
                     rec.entity_id,
                     rec.endpoint.clone(),
                     rec.so_reuseport,
                     rec.loopback_scope,
-                );
-            }
+                )?;
+            let listener = ListenerState {
+                entity_id: rec.entity_id,
+                endpoint: rec.endpoint.clone(),
+                listen_refcount: self.listen_count(rec.entity_id, &rec.endpoint),
+                is_registered_listener: true,
+                loopback_scope: rec.loopback_scope,
+            };
+            self.publish_listener(listener, rec.so_reuseport).await?;
         }
+        self.settle_conflicts().await?;
         Ok(())
     }
 

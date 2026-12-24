@@ -78,6 +78,8 @@ pub struct BindConflictEnforcer {
     mode: BindEnforcementMode,
     next_ephemeral_port: u16,
     binds: Vec<ActiveBind>,
+    /// Listeners in [`LoopbackScope::MeshShared`] on other hosts, with their `SO_REUSEPORT`.
+    replicated: Vec<(EndpointTuple, bool)>,
     sentinels: BTreeMap<(String, u16), FourSocketSentinelBinding>,
 }
 
@@ -87,6 +89,7 @@ impl BindConflictEnforcer {
             mode,
             next_ephemeral_port: 32768,
             binds: Vec::new(),
+            replicated: Vec::new(),
             sentinels: BTreeMap::new(),
         }
     }
@@ -138,7 +141,7 @@ impl BindConflictEnforcer {
                 continue;
             }
 
-            if Self::endpoints_conflict(
+            if endpoints_conflict(
                 (&existing.tuple, existing.so_reuseport),
                 (&resolved, so_reuseport),
             ) {
@@ -149,8 +152,31 @@ impl BindConflictEnforcer {
             }
         }
 
+        if scope == LoopbackScope::MeshShared {
+            if let Some((held, _)) = self.replicated.iter().find(|(endpoint, reuseport)| {
+                endpoints_conflict((endpoint, *reuseport), (&resolved, so_reuseport))
+            }) {
+                return Err(FabricError::AddrInUse(format!(
+                    "-EADDRINUSE ({:?}): {resolved:?} conflicts with {held:?} on another host",
+                    self.mode
+                )));
+            }
+        }
+
+        self.hold(entity_id, resolved.clone(), so_reuseport, scope)?;
+        Ok(resolved)
+    }
+
+    /// Records a bind that the kernel has already accepted, without asking whether it conflicts.
+    pub(crate) fn hold(
+        &mut self,
+        entity_id: EntityId,
+        tuple: EndpointTuple,
+        so_reuseport: bool,
+        scope: LoopbackScope,
+    ) -> FabricResult<()> {
         if self.mode == BindEnforcementMode::FourSocketSentinel {
-            if let EndpointTuple::Ip { port, protocol, .. } = &resolved {
+            if let EndpointTuple::Ip { port, protocol, .. } = &tuple {
                 let sentinel = FourSocketSentinelBinding::new(*port, false, false)
                     .map_err(|e| FabricError::InvalidState(e.to_string()))?;
                 self.sentinels.insert((protocol.clone(), *port), sentinel);
@@ -159,11 +185,16 @@ impl BindConflictEnforcer {
 
         self.binds.push(ActiveBind {
             entity_id,
-            tuple: resolved.clone(),
+            tuple,
             so_reuseport,
             scope,
         });
-        Ok(resolved)
+        Ok(())
+    }
+
+    /// Replaces the listeners known to be held on other hosts, which later binds in [`LoopbackScope::MeshShared`] must not conflict with. Binds that are held already stay.
+    pub fn set_replicated(&mut self, listeners: Vec<(EndpointTuple, bool)>) {
+        self.replicated = listeners;
     }
 
     pub fn release_bind(&mut self, entity_id: EntityId, tuple: &EndpointTuple) {
@@ -179,7 +210,9 @@ impl BindConflictEnforcer {
             } else {
                 self.next_ephemeral_port + 1
             };
-            let occupied = self.binds.iter().any(|b| match &b.tuple {
+            let held = self.binds.iter().map(|bind| &bind.tuple);
+            let replicated = self.replicated.iter().map(|(endpoint, _)| endpoint);
+            let occupied = held.chain(replicated).any(|endpoint| match endpoint {
                 EndpointTuple::Ip { port, .. } => *port == candidate,
                 EndpointTuple::Unix { .. } => false,
             });
@@ -192,52 +225,52 @@ impl BindConflictEnforcer {
         ))
     }
 
-    /// Whether two endpoints cannot be bound at once, by the rule `sb_socket_bind` applies ([`BoundAddr::conflicts_with`]).
-    fn endpoints_conflict(
-        (a, a_reuseport): (&EndpointTuple, bool),
-        (b, b_reuseport): (&EndpointTuple, bool),
-    ) -> bool {
-        match (a, b) {
-            (
-                EndpointTuple::Unix {
-                    sun_path: p1,
-                    abstract_ns: a1,
-                },
-                EndpointTuple::Unix {
-                    sun_path: p2,
-                    abstract_ns: a2,
-                },
-            ) => p1 == p2 && a1 == a2,
-            (
-                EndpointTuple::Ip {
-                    ip: ip1,
-                    port: port1,
-                    protocol: proto1,
-                    v6only: v6_1,
-                },
-                EndpointTuple::Ip {
-                    ip: ip2,
-                    port: port2,
-                    protocol: proto2,
-                    v6only: v6_2,
-                },
-            ) => {
-                if port1 != port2 || proto1 != proto2 {
-                    return false;
-                }
-                BoundAddr::new(*ip1, *v6_1, a_reuseport).conflicts_with(&BoundAddr::new(
-                    *ip2,
-                    *v6_2,
-                    b_reuseport,
-                ))
-            }
-            _ => false,
-        }
-    }
-
     pub fn active_sentinel_addrs(&self, protocol: &str, port: u16) -> Option<[IpAddr; 4]> {
         self.sentinels
             .get(&(protocol.to_string(), port))
             .map(FourSocketSentinelBinding::guarded_addrs)
+    }
+}
+
+/// Whether two endpoints cannot be bound at once, by the rule `sb_socket_bind` applies ([`BoundAddr::conflicts_with`]).
+pub(crate) fn endpoints_conflict(
+    (a, a_reuseport): (&EndpointTuple, bool),
+    (b, b_reuseport): (&EndpointTuple, bool),
+) -> bool {
+    match (a, b) {
+        (
+            EndpointTuple::Unix {
+                sun_path: p1,
+                abstract_ns: a1,
+            },
+            EndpointTuple::Unix {
+                sun_path: p2,
+                abstract_ns: a2,
+            },
+        ) => p1 == p2 && a1 == a2,
+        (
+            EndpointTuple::Ip {
+                ip: ip1,
+                port: port1,
+                protocol: proto1,
+                v6only: v6_1,
+            },
+            EndpointTuple::Ip {
+                ip: ip2,
+                port: port2,
+                protocol: proto2,
+                v6only: v6_2,
+            },
+        ) => {
+            if port1 != port2 || proto1 != proto2 {
+                return false;
+            }
+            BoundAddr::new(*ip1, *v6_1, a_reuseport).conflicts_with(&BoundAddr::new(
+                *ip2,
+                *v6_2,
+                b_reuseport,
+            ))
+        }
+        _ => false,
     }
 }

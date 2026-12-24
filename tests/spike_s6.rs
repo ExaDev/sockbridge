@@ -2,10 +2,11 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use fabric_schema::identity::{EntityId, HostId};
+use fabric_schema::identity::{EntityId, HostId, MemberId};
 use fabric_traits::{EndpointTuple, FabricError, ListenerState, LoopbackScope, RouteTableSync};
 use sockbridge::{
-    BindEnforcementMode, EndpointCrdt, LocalRouteTableSync, SockDiagRecord, SockbridgeController,
+    BindEnforcementMode, CrdtClock, CrdtListenerRecord, EndpointCrdt, LocalRouteTableSync,
+    SockDiagRecord, SockbridgeController,
 };
 
 fn entity(b: u8) -> EntityId {
@@ -19,7 +20,12 @@ fn host(b: u8) -> HostId {
 #[tokio::test]
 async fn spike_s6_sk_storage_refcount_dual_stack_v6only_port0_and_eaddrinuse() {
     let sync = LocalRouteTableSync::default();
-    let ctrl = SockbridgeController::new(host(1), sync, BindEnforcementMode::BpfLsmSocketBind);
+    let ctrl = SockbridgeController::new(
+        host(1),
+        MemberId([1; 32]),
+        sync,
+        BindEnforcementMode::BpfLsmSocketBind,
+    );
     let e1 = entity(0x11);
     let e2 = entity(0x22);
 
@@ -142,7 +148,12 @@ async fn spike_s6_sk_storage_refcount_dual_stack_v6only_port0_and_eaddrinuse() {
 #[tokio::test]
 async fn spike_s6_four_sentinel_unix_waypipe_diag_and_crdt_isolation() {
     let sync = LocalRouteTableSync::default();
-    let ctrl = SockbridgeController::new(host(2), sync, BindEnforcementMode::FourSocketSentinel);
+    let ctrl = SockbridgeController::new(
+        host(2),
+        MemberId([2; 32]),
+        sync,
+        BindEnforcementMode::FourSocketSentinel,
+    );
     let e1 = entity(0xAA);
     let e2 = entity(0xBB);
 
@@ -240,17 +251,25 @@ async fn spike_s6_four_sentinel_unix_waypipe_diag_and_crdt_isolation() {
         is_registered_listener: true,
         loopback_scope: LoopbackScope::MeshShared,
     };
-    c_a.apply_local(host(1), 1, st1.clone(), false);
-    c_b.apply_local(
-        host(2),
+    let record = |seq, state: ListenerState| CrdtListenerRecord {
+        clock: CrdtClock {
+            seq,
+            host_id: host(1),
+        },
+        member_id: MemberId([1; 32]),
+        so_reuseport: false,
+        tombstone: state.listen_refcount == 0,
+        state,
+    };
+    c_a.apply(record(1, st1.clone()));
+    c_b.apply(record(
         2,
         ListenerState {
             listen_refcount: 0,
             is_registered_listener: false,
             ..st1
         },
-        true,
-    );
+    ));
     let mut m1 = c_a.clone();
     m1.merge(&c_b);
     let mut m2 = c_b.clone();
