@@ -22,8 +22,8 @@ codegen-units = 1
 ebpf = ["dep:aya", "sockbridge-common/user"]
 
 [dependencies]
-fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "a0f04a0453dd6a1fa21444075113168cdcf31553" }
-fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "a0f04a0453dd6a1fa21444075113168cdcf31553" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "e4e5fed798f39067b3932e4fd40f9ec4c35182a1" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "e4e5fed798f39067b3932e4fd40f9ec4c35182a1" }
 async-trait = "0.1"
 blake3 = "1.5"
 serde = { version = "1", features = ["derive"] }
