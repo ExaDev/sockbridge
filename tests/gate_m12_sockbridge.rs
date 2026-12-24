@@ -4,65 +4,14 @@
 //! - Pure-Rust `aya-ebpf` ELF64 structural validation (`sockbridge-ebpf` & `sockbridge-unix-connect`)
 //! - `#[ignore]` live Linux kernel BPF load/attach/`reserve_port` test gated by `FABRIC_LIVE_BPF=1`
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::thread;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use fabric_schema::identity::{EntityId, HostId};
+use fabric_schema::identity::EntityId;
 use fabric_traits::{EndpointTuple, FabricError, LoopbackScope};
-use sockbridge::{
-    BindConflictEnforcer, BindEnforcementMode, FourSocketSentinelBinding, LocalRouteTableSync,
-    SockbridgeController, WaypipeError, WaypipePlan, WaypipeRole,
-};
-use socket2::{Domain, Protocol, Socket, Type};
+use sockbridge::{BindConflictEnforcer, BindEnforcementMode, FourSocketSentinelBinding};
 
 fn entity(b: u8) -> EntityId {
     EntityId([b; 32])
-}
-
-fn host(b: u8) -> HostId {
-    HostId([b; 32])
-}
-
-fn bind_tcp_strict(addr: SocketAddr, v6only: Option<bool>) -> std::io::Result<Socket> {
-    let domain = if addr.is_ipv6() {
-        Domain::IPV6
-    } else {
-        Domain::IPV4
-    };
-    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-    sock.set_reuse_address(false)?;
-    sock.set_reuse_port(false)?;
-    if let Some(only_v6) = v6only {
-        sock.set_only_v6(only_v6)?;
-    }
-    sock.bind(&addr.into())?;
-    sock.listen(16)?;
-    Ok(sock)
-}
-
-fn bind_udp_strict(addr: SocketAddr, v6only: Option<bool>) -> std::io::Result<Socket> {
-    let domain = if addr.is_ipv6() {
-        Domain::IPV6
-    } else {
-        Domain::IPV4
-    };
-    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    sock.set_reuse_address(false)?;
-    sock.set_reuse_port(false)?;
-    if let Some(only_v6) = v6only {
-        sock.set_only_v6(only_v6)?;
-    }
-    sock.bind(&addr.into())?;
-    Ok(sock)
-}
-
-fn ipv6_unavailable(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
-    ) || matches!(err.raw_os_error(), Some(97 | 47 | 99 | 49))
 }
 
 #[test]
@@ -204,243 +153,308 @@ fn gate_m12_four_sentinel_model_conflict_matrix() {
     }
 }
 
-#[test]
-fn gate_m12_real_os_four_sentinel_tcp_udp_conflict_matrix() {
-    // 1. Ephemeral port=0 on 127.0.0.1 blocks duplicate 127.0.0.1 and 0.0.0.0 binds.
-    let s_v4 = bind_tcp_strict(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), None).unwrap();
-    let p_v4 = s_v4.local_addr().unwrap().as_socket().unwrap().port();
-    assert_ne!(p_v4, 0);
-    assert_eq!(
-        bind_tcp_strict(SocketAddr::from((Ipv4Addr::LOCALHOST, p_v4)), None)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::AddrInUse
-    );
-    assert_eq!(
-        bind_tcp_strict(SocketAddr::from((Ipv4Addr::UNSPECIFIED, p_v4)), None)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::AddrInUse
-    );
-    drop(s_v4);
+/// Real sockets: `SO_REUSEPORT` and the standard library's `AF_UNIX` types do not exist on Windows, whose bind conflict rules also differ from the POSIX ones asserted here.
+#[cfg(unix)]
+mod unix_tests {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::thread;
 
-    // 2. Wildcard 0.0.0.0 blocks 127.0.0.1.
-    let s_any4 = bind_tcp_strict(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), None).unwrap();
-    let p_any4 = s_any4.local_addr().unwrap().as_socket().unwrap().port();
-    assert_eq!(
-        bind_tcp_strict(SocketAddr::from((Ipv4Addr::LOCALHOST, p_any4)), None)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::AddrInUse
-    );
-    drop(s_any4);
-
-    // 3. Real OS UDP conflict matrix on 0.0.0.0 vs 127.0.0.1.
-    let u_any4 = bind_udp_strict(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), None).unwrap();
-    let p_udp = u_any4.local_addr().unwrap().as_socket().unwrap().port();
-    assert_eq!(
-        bind_udp_strict(SocketAddr::from((Ipv4Addr::LOCALHOST, p_udp)), None)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::AddrInUse
-    );
-    drop(u_any4);
-
-    // 4. IPv6 ::1, dual-stack :: (v6only=0), and v6only=1 isolation against 0.0.0.0.
-    let s_lo6 = match bind_tcp_strict(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)), Some(true)) {
-        Ok(s) => s,
-        Err(err) if ipv6_unavailable(&err) => {
-            eprintln!("skipping IPv6 OS sentinel assertions (IPv6 unavailable: {err})");
-            return;
-        }
-        Err(err) => panic!("unexpected ::1 bind failure: {err}"),
+    use fabric_schema::identity::HostId;
+    use fabric_traits::{FabricError, LoopbackScope};
+    use sockbridge::{
+        BindEnforcementMode, LocalRouteTableSync, SockbridgeController, WaypipeError, WaypipePlan,
+        WaypipeRole,
     };
-    let p_lo6 = s_lo6.local_addr().unwrap().as_socket().unwrap().port();
-    assert_eq!(
-        bind_tcp_strict(SocketAddr::from((Ipv6Addr::LOCALHOST, p_lo6)), Some(true))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::AddrInUse
-    );
-    assert_eq!(
-        bind_tcp_strict(SocketAddr::from((Ipv6Addr::UNSPECIFIED, p_lo6)), Some(true))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::AddrInUse
-    );
-    drop(s_lo6);
+    use socket2::{Domain, Protocol, Socket, Type};
 
-    // Dual-stack `::` with v6only=0 blocks 127.0.0.1, 0.0.0.0, and ::1.
-    let s_dual =
-        bind_tcp_strict(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)), Some(false)).unwrap();
-    let p_dual = s_dual.local_addr().unwrap().as_socket().unwrap().port();
-    for (addr, v6only) in [
-        (SocketAddr::from((Ipv4Addr::LOCALHOST, p_dual)), None),
-        (SocketAddr::from((Ipv4Addr::UNSPECIFIED, p_dual)), None),
-        (SocketAddr::from((Ipv6Addr::LOCALHOST, p_dual)), Some(true)),
-    ] {
-        assert_eq!(
-            bind_tcp_strict(addr, v6only).unwrap_err().kind(),
-            ErrorKind::AddrInUse,
-            "expected AddrInUse for {addr} against dual-stack [::]:{p_dual} (v6only=0)"
-        );
+    use super::entity;
+
+    fn host(b: u8) -> HostId {
+        HostId([b; 32])
     }
-    drop(s_dual);
 
-    // `::` with v6only=1 blocks `::1` while permitting an independent `0.0.0.0` bind.
-    let s_v6 = bind_tcp_strict(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)), Some(true)).unwrap();
-    let p_v6 = s_v6.local_addr().unwrap().as_socket().unwrap().port();
-    assert_eq!(
-        bind_tcp_strict(SocketAddr::from((Ipv6Addr::LOCALHOST, p_v6)), Some(true))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::AddrInUse
-    );
-    let _s_v4_coexist =
-        bind_tcp_strict(SocketAddr::from((Ipv4Addr::UNSPECIFIED, p_v6)), None).unwrap();
-}
+    fn bind_tcp_strict(addr: SocketAddr, v6only: Option<bool>) -> std::io::Result<Socket> {
+        let domain = if addr.is_ipv6() {
+            Domain::IPV6
+        } else {
+            Domain::IPV4
+        };
+        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        sock.set_reuse_address(false)?;
+        sock.set_reuse_port(false)?;
+        if let Some(only_v6) = v6only {
+            sock.set_only_v6(only_v6)?;
+        }
+        sock.bind(&addr.into())?;
+        sock.listen(16)?;
+        Ok(sock)
+    }
 
-#[tokio::test]
-async fn gate_m12_waypipe_plan_validation_and_live_af_unix_relay() {
-    // Reject empty, NUL, self-redirect, Linux >= 108B, macOS host >= 104B, macOS abstract.
-    assert!(matches!(
-        WaypipePlan::new(WaypipeRole::Client, "", "/run/wp.sock", false),
-        Err(WaypipeError::EmptyPath { field: "guest" })
-    ));
-    assert!(matches!(
-        WaypipePlan::new(WaypipeRole::Client, "/tmp/w\0bad", "/run/wp.sock", false),
-        Err(WaypipeError::InteriorNul { field: "guest" })
-    ));
-    assert!(matches!(
-        WaypipePlan::new(WaypipeRole::Client, "/tmp/w", "/tmp/w", false),
-        Err(WaypipeError::SelfRedirect(_))
-    ));
-    let long_linux = format!("/{}", "a".repeat(107));
-    assert!(matches!(
-        WaypipePlan::new(WaypipeRole::Client, "/tmp/w", long_linux, false),
-        Err(WaypipeError::PathTooLong {
-            field: "bridge",
-            len: 108,
-            max: 107
-        })
-    ));
-    let long_macos = format!("/{}", "m".repeat(103));
-    let base_plan = WaypipePlan::new(WaypipeRole::Server, "/tmp/wayland-0", "/run/wp.sock", false)
+    fn bind_udp_strict(addr: SocketAddr, v6only: Option<bool>) -> std::io::Result<Socket> {
+        let domain = if addr.is_ipv6() {
+            Domain::IPV6
+        } else {
+            Domain::IPV4
+        };
+        let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        sock.set_reuse_address(false)?;
+        sock.set_reuse_port(false)?;
+        if let Some(only_v6) = v6only {
+            sock.set_only_v6(only_v6)?;
+        }
+        sock.bind(&addr.into())?;
+        Ok(sock)
+    }
+
+    fn ipv6_unavailable(err: &std::io::Error) -> bool {
+        matches!(
+            err.kind(),
+            ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
+        ) || matches!(err.raw_os_error(), Some(97 | 47 | 99 | 49))
+    }
+
+    #[test]
+    fn gate_m12_real_os_four_sentinel_tcp_udp_conflict_matrix() {
+        // 1. Ephemeral port=0 on 127.0.0.1 blocks duplicate 127.0.0.1 and 0.0.0.0 binds.
+        let s_v4 = bind_tcp_strict(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), None).unwrap();
+        let p_v4 = s_v4.local_addr().unwrap().as_socket().unwrap().port();
+        assert_ne!(p_v4, 0);
+        assert_eq!(
+            bind_tcp_strict(SocketAddr::from((Ipv4Addr::LOCALHOST, p_v4)), None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AddrInUse
+        );
+        assert_eq!(
+            bind_tcp_strict(SocketAddr::from((Ipv4Addr::UNSPECIFIED, p_v4)), None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AddrInUse
+        );
+        drop(s_v4);
+
+        // 2. Wildcard 0.0.0.0 blocks 127.0.0.1.
+        let s_any4 = bind_tcp_strict(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), None).unwrap();
+        let p_any4 = s_any4.local_addr().unwrap().as_socket().unwrap().port();
+        assert_eq!(
+            bind_tcp_strict(SocketAddr::from((Ipv4Addr::LOCALHOST, p_any4)), None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AddrInUse
+        );
+        drop(s_any4);
+
+        // 3. Real OS UDP conflict matrix on 0.0.0.0 vs 127.0.0.1.
+        let u_any4 = bind_udp_strict(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), None).unwrap();
+        let p_udp = u_any4.local_addr().unwrap().as_socket().unwrap().port();
+        assert_eq!(
+            bind_udp_strict(SocketAddr::from((Ipv4Addr::LOCALHOST, p_udp)), None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AddrInUse
+        );
+        drop(u_any4);
+
+        // 4. IPv6 ::1, dual-stack :: (v6only=0), and v6only=1 isolation against 0.0.0.0.
+        let s_lo6 = match bind_tcp_strict(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)), Some(true)) {
+            Ok(s) => s,
+            Err(err) if ipv6_unavailable(&err) => {
+                eprintln!("skipping IPv6 OS sentinel assertions (IPv6 unavailable: {err})");
+                return;
+            }
+            Err(err) => panic!("unexpected ::1 bind failure: {err}"),
+        };
+        let p_lo6 = s_lo6.local_addr().unwrap().as_socket().unwrap().port();
+        assert_eq!(
+            bind_tcp_strict(SocketAddr::from((Ipv6Addr::LOCALHOST, p_lo6)), Some(true))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AddrInUse
+        );
+        assert_eq!(
+            bind_tcp_strict(SocketAddr::from((Ipv6Addr::UNSPECIFIED, p_lo6)), Some(true))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AddrInUse
+        );
+        drop(s_lo6);
+
+        // Dual-stack `::` with v6only=0 blocks 127.0.0.1, 0.0.0.0, and ::1.
+        let s_dual =
+            bind_tcp_strict(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)), Some(false)).unwrap();
+        let p_dual = s_dual.local_addr().unwrap().as_socket().unwrap().port();
+        for (addr, v6only) in [
+            (SocketAddr::from((Ipv4Addr::LOCALHOST, p_dual)), None),
+            (SocketAddr::from((Ipv4Addr::UNSPECIFIED, p_dual)), None),
+            (SocketAddr::from((Ipv6Addr::LOCALHOST, p_dual)), Some(true)),
+        ] {
+            assert_eq!(
+                bind_tcp_strict(addr, v6only).unwrap_err().kind(),
+                ErrorKind::AddrInUse,
+                "expected AddrInUse for {addr} against dual-stack [::]:{p_dual} (v6only=0)"
+            );
+        }
+        drop(s_dual);
+
+        // `::` with v6only=1 blocks `::1` while permitting an independent `0.0.0.0` bind.
+        let s_v6 =
+            bind_tcp_strict(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)), Some(true)).unwrap();
+        let p_v6 = s_v6.local_addr().unwrap().as_socket().unwrap().port();
+        assert_eq!(
+            bind_tcp_strict(SocketAddr::from((Ipv6Addr::LOCALHOST, p_v6)), Some(true))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AddrInUse
+        );
+        let _s_v4_coexist =
+            bind_tcp_strict(SocketAddr::from((Ipv4Addr::UNSPECIFIED, p_v6)), None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn gate_m12_waypipe_plan_validation_and_live_af_unix_relay() {
+        // Reject empty, NUL, self-redirect, Linux >= 108B, macOS host >= 104B, macOS abstract.
+        assert!(matches!(
+            WaypipePlan::new(WaypipeRole::Client, "", "/run/wp.sock", false),
+            Err(WaypipeError::EmptyPath { field: "guest" })
+        ));
+        assert!(matches!(
+            WaypipePlan::new(WaypipeRole::Client, "/tmp/w\0bad", "/run/wp.sock", false),
+            Err(WaypipeError::InteriorNul { field: "guest" })
+        ));
+        assert!(matches!(
+            WaypipePlan::new(WaypipeRole::Client, "/tmp/w", "/tmp/w", false),
+            Err(WaypipeError::SelfRedirect(_))
+        ));
+        let long_linux = format!("/{}", "a".repeat(107));
+        assert!(matches!(
+            WaypipePlan::new(WaypipeRole::Client, "/tmp/w", long_linux, false),
+            Err(WaypipeError::PathTooLong {
+                field: "bridge",
+                len: 108,
+                max: 107
+            })
+        ));
+        let long_macos = format!("/{}", "m".repeat(103));
+        let base_plan =
+            WaypipePlan::new(WaypipeRole::Server, "/tmp/wayland-0", "/run/wp.sock", false)
+                .unwrap()
+                .with_disable_gpu(true);
+        assert!(matches!(
+            base_plan.clone().with_host_socket(long_macos.clone(), true),
+            Err(WaypipeError::PathTooLong {
+                field: "host",
+                len: 104,
+                max: 103
+            })
+        ));
+        // Same 104-byte path is valid on a Linux host (limit 107 pathname chars).
+        assert!(base_plan
+            .clone()
+            .with_host_socket(long_macos, false)
+            .is_ok());
+        assert!(matches!(
+            base_plan.clone().with_host_socket("\0fabric-display", true),
+            Err(WaypipeError::UnsupportedAbstractOnHost(_))
+        ));
+
+        // Valid Linux abstract-namespace encoding matches sockbridge-common::SunPathBuf.
+        let abs_plan =
+            WaypipePlan::new(WaypipeRole::Client, "wayland-guest", "fabric-wp-0", true).unwrap();
+        let bpf_abs = abs_plan.to_bpf_sun_path_buf().unwrap();
+        assert_eq!(bpf_abs.path[0], 0);
+        assert_eq!(&bpf_abs.path[1..bpf_abs.len as usize], b"fabric-wp-0");
+
+        // Valid macOS-host plan + controller registration + argv check.
+        let tmp = tempfile::tempdir().unwrap();
+        let host_sock = tmp.path().join("host.sock");
+        let bridge_sock = tmp.path().join("bridge.sock");
+        let plan = WaypipePlan::new(
+            WaypipeRole::Client,
+            "/tmp/wayland-0",
+            bridge_sock.to_str().unwrap(),
+            false,
+        )
+        .unwrap()
+        .with_host_socket(host_sock.to_str().unwrap(), cfg!(target_os = "macos"))
         .unwrap()
         .with_disable_gpu(true);
-    assert!(matches!(
-        base_plan.clone().with_host_socket(long_macos.clone(), true),
-        Err(WaypipeError::PathTooLong {
-            field: "host",
-            len: 104,
-            max: 103
-        })
-    ));
-    // Same 104-byte path is valid on a Linux host (limit 107 pathname chars).
-    assert!(base_plan
-        .clone()
-        .with_host_socket(long_macos, false)
-        .is_ok());
-    assert!(matches!(
-        base_plan.clone().with_host_socket("\0fabric-display", true),
-        Err(WaypipeError::UnsupportedAbstractOnHost(_))
-    ));
 
-    // Valid Linux abstract-namespace encoding matches sockbridge-common::SunPathBuf.
-    let abs_plan =
-        WaypipePlan::new(WaypipeRole::Client, "wayland-guest", "fabric-wp-0", true).unwrap();
-    let bpf_abs = abs_plan.to_bpf_sun_path_buf().unwrap();
-    assert_eq!(bpf_abs.path[0], 0);
-    assert_eq!(&bpf_abs.path[1..bpf_abs.len as usize], b"fabric-wp-0");
+        let bpf_buf = plan.to_bpf_sun_path_buf().unwrap();
+        assert_eq!(
+            &bpf_buf.path[..bpf_buf.len as usize],
+            bridge_sock.to_str().unwrap().as_bytes()
+        );
+        assert_eq!(
+            plan.waypipe_args(),
+            vec![
+                "--socket".to_string(),
+                bridge_sock.to_str().unwrap().to_string(),
+                "--no-gpu".to_string(),
+                "client".to_string(),
+            ]
+        );
 
-    // Valid macOS-host plan + controller registration + argv check.
-    let tmp = tempfile::tempdir().unwrap();
-    let host_sock = tmp.path().join("host.sock");
-    let bridge_sock = tmp.path().join("bridge.sock");
-    let plan = WaypipePlan::new(
-        WaypipeRole::Client,
-        "/tmp/wayland-0",
-        bridge_sock.to_str().unwrap(),
-        false,
-    )
-    .unwrap()
-    .with_host_socket(host_sock.to_str().unwrap(), cfg!(target_os = "macos"))
-    .unwrap()
-    .with_disable_gpu(true);
+        let ctrl = SockbridgeController::new(
+            host(7),
+            LocalRouteTableSync::default(),
+            BindEnforcementMode::FourSocketSentinel,
+        );
+        assert_eq!(
+            plan.bind_and_register(&ctrl, 77, entity(0x42), LoopbackScope::MeshShared)
+                .await
+                .unwrap(),
+            1
+        );
+        let rewritten = ctrl.rewrite_unix_connect_path("/tmp/wayland-0");
+        assert_eq!(rewritten, bridge_sock.to_str().unwrap());
 
-    let bpf_buf = plan.to_bpf_sun_path_buf().unwrap();
-    assert_eq!(
-        &bpf_buf.path[..bpf_buf.len as usize],
-        bridge_sock.to_str().unwrap().as_bytes()
-    );
-    assert_eq!(
-        plan.waypipe_args(),
-        vec![
-            "--socket".to_string(),
-            bridge_sock.to_str().unwrap().to_string(),
-            "--no-gpu".to_string(),
-            "client".to_string(),
-        ]
-    );
+        // Duplicate AF_UNIX bind on the same path fails with AddrInUse.
+        assert!(matches!(
+            ctrl.bind_unix_socket(
+                78,
+                entity(0x43),
+                "/tmp/wayland-0",
+                None,
+                false,
+                LoopbackScope::MeshShared,
+            )
+            .await,
+            Err(FabricError::AddrInUse(_))
+        ));
 
-    let ctrl = SockbridgeController::new(
-        host(7),
-        LocalRouteTableSync::default(),
-        BindEnforcementMode::FourSocketSentinel,
-    );
-    assert_eq!(
-        plan.bind_and_register(&ctrl, 77, entity(0x42), LoopbackScope::MeshShared)
-            .await
-            .unwrap(),
-        1
-    );
-    let rewritten = ctrl.rewrite_unix_connect_path("/tmp/wayland-0");
-    assert_eq!(rewritten, bridge_sock.to_str().unwrap());
+        // Real AF_UNIX bidirectional relay from rewritten bridge path to host display socket.
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let bridge_listener = UnixListener::bind(&rewritten).unwrap();
 
-    // Duplicate AF_UNIX bind on the same path fails with AddrInUse.
-    assert!(matches!(
-        ctrl.bind_unix_socket(
-            78,
-            entity(0x43),
-            "/tmp/wayland-0",
-            None,
-            false,
-            LoopbackScope::MeshShared,
-        )
-        .await,
-        Err(FabricError::AddrInUse(_))
-    ));
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = conn.read(&mut buf).unwrap();
+            conn.write_all(&buf[..n]).unwrap();
+        });
 
-    // Real AF_UNIX bidirectional relay from rewritten bridge path to host display socket.
-    let host_listener = UnixListener::bind(&host_sock).unwrap();
-    let bridge_listener = UnixListener::bind(&rewritten).unwrap();
+        let relay_target = host_sock.clone();
+        let relay_thread = thread::spawn(move || {
+            let (mut client, _) = bridge_listener.accept().unwrap();
+            let mut upstream = UnixStream::connect(relay_target).unwrap();
+            let mut buf = [0u8; 64];
+            let n = client.read(&mut buf).unwrap();
+            upstream.write_all(&buf[..n]).unwrap();
+            let m = upstream.read(&mut buf).unwrap();
+            client.write_all(&buf[..m]).unwrap();
+        });
 
-    let host_thread = thread::spawn(move || {
-        let (mut conn, _) = host_listener.accept().unwrap();
-        let mut buf = [0u8; 64];
-        let n = conn.read(&mut buf).unwrap();
-        conn.write_all(&buf[..n]).unwrap();
-    });
+        let mut guest = UnixStream::connect(&rewritten).unwrap();
+        guest.write_all(b"waypipe-wl-display-ping").unwrap();
+        let mut reply = [0u8; 64];
+        let got = guest.read(&mut reply).unwrap();
+        assert_eq!(&reply[..got], b"waypipe-wl-display-ping");
 
-    let relay_target = host_sock.clone();
-    let relay_thread = thread::spawn(move || {
-        let (mut client, _) = bridge_listener.accept().unwrap();
-        let mut upstream = UnixStream::connect(relay_target).unwrap();
-        let mut buf = [0u8; 64];
-        let n = client.read(&mut buf).unwrap();
-        upstream.write_all(&buf[..n]).unwrap();
-        let m = upstream.read(&mut buf).unwrap();
-        client.write_all(&buf[..m]).unwrap();
-    });
-
-    let mut guest = UnixStream::connect(&rewritten).unwrap();
-    guest.write_all(b"waypipe-wl-display-ping").unwrap();
-    let mut reply = [0u8; 64];
-    let got = guest.read(&mut reply).unwrap();
-    assert_eq!(&reply[..got], b"waypipe-wl-display-ping");
-
-    relay_thread.join().unwrap();
-    host_thread.join().unwrap();
+        relay_thread.join().unwrap();
+        host_thread.join().unwrap();
+    }
 }
 
 #[cfg(all(feature = "ebpf", target_os = "linux"))]
