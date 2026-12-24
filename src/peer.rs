@@ -1,5 +1,6 @@
 //! Listeners of the session that other hosts hold, and the mesh address behind which each one is reached.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use fabric_schema::identity::FabricId;
@@ -59,6 +60,17 @@ impl RemoteListener {
             ..self
         })
     }
+}
+
+/// Routes for [`crate::LoopbackBridge::set_routes`] that make `listeners` reachable at their loopback addresses. Where several share an address through `SO_REUSEPORT`, the first gets it.
+pub fn loopback_routes(listeners: &[RemoteListener]) -> BTreeMap<SocketAddr, RemoteListener> {
+    let mut routes = BTreeMap::new();
+    for listener in listeners {
+        for addr in listener.loopback_addrs() {
+            routes.entry(addr).or_insert_with(|| listener.clone());
+        }
+    }
+    routes
 }
 
 impl<S: RouteTableSync> SockbridgeController<S> {

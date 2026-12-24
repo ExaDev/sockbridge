@@ -12,7 +12,8 @@ use fabric_traits::{
     PreemptReason, PskProposal, WgVipController,
 };
 use sockbridge::{
-    BindEnforcementMode, LocalRouteTableSync, SockbridgeController, WaypipePlan, WaypipeRole,
+    loopback_routes, BindEnforcementMode, LocalRouteTableSync, SockbridgeController, WaypipePlan,
+    WaypipeRole,
 };
 
 fn unused<T>(method: &str) -> FabricResult<T> {
@@ -190,6 +191,9 @@ async fn a_remote_listener_appears_at_the_loopback_addresses_it_covers() {
         let found = here.remote_listeners(&mesh, FABRIC).unwrap();
         let expected: Vec<SocketAddr> = expected.iter().map(|addr| addr.parse().unwrap()).collect();
         assert_eq!(found[0].loopback_addrs(), expected, "{endpoint:?}");
+        let routes = loopback_routes(&found);
+        assert!(routes.keys().eq(&expected), "{endpoint:?}: {routes:?}");
+        assert!(routes.values().all(|listener| *listener == found[0]));
     }
 }
 

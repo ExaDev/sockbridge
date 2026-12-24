@@ -30,6 +30,7 @@ blake3 = "1.5"
 serde = { version = "1", features = ["derive"] }
 sockbridge-common = { path = "sockbridge-common" }
 thiserror = "2"
+socket2 = { version = "0.6", features = ["all"] }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -45,7 +46,6 @@ cargo_metadata = "0.23"
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "testing"] }
-socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync"] }
 
