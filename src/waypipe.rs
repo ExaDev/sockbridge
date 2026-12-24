@@ -6,8 +6,10 @@
 //! `AF_UNIX` socket path is validated against Darwin's 104-byte `sockaddr_un.sun_path` limit and
 //! Linux abstract-namespace sockets are rejected for the host endpoint.
 
+use std::borrow::Cow;
+
 use fabric_schema::identity::EntityId;
-use fabric_traits::{FabricResult, LoopbackScope, RouteTableSync};
+use fabric_traits::{FabricError, FabricResult, HostAdoptionBridge, LoopbackScope, RouteTableSync};
 use serde::{Deserialize, Serialize};
 use sockbridge_common::{SunPathBuf, SUN_PATH_LEN};
 use thiserror::Error;
@@ -181,12 +183,32 @@ impl WaypipePlan {
     /// Canonical `sun_path` bytes of `path`, with the leading NUL that an abstract name may leave out.
     fn encode(&self, field: &'static str, path: &str) -> Result<SunPathBuf, WaypipeError> {
         Self::validate_sun_path(field, path, self.abstract_ns, LINUX_SUN_PATH_LEN)?;
-        let encoded = if self.abstract_ns && !path.starts_with('\0') {
-            SunPathBuf::new(format!("\0{path}").as_bytes())
+        SunPathBuf::new(self.guest_name(path).as_bytes()).ok_or(WaypipeError::EmptyPath { field })
+    }
+
+    /// A name inside the guest as `sun_path` spells it: an abstract one starts with NUL, which the plan may leave out.
+    fn guest_name<'a>(&self, path: &'a str) -> Cow<'a, str> {
+        if self.abstract_ns && !path.starts_with('\0') {
+            Cow::Owned(format!("\0{path}"))
         } else {
-            SunPathBuf::new(path.as_bytes())
-        };
-        encoded.ok_or(WaypipeError::EmptyPath { field })
+            Cow::Borrowed(path)
+        }
+    }
+
+    /// Has `host` project the host socket of the plan into the guest under the bridge name, so that a client which connects to the guest name and is redirected reaches the socket of the host.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::InvalidState`] for a plan without a host socket ([`Self::with_host_socket`]), and whatever the host refuses the projection with.
+    pub async fn project_host_socket<H: HostAdoptionBridge + ?Sized>(
+        &self,
+        host: &H,
+    ) -> FabricResult<()> {
+        let host_sun_path = self.host_sun_path.as_deref().ok_or_else(|| {
+            FabricError::InvalidState("the waypipe plan names no host socket".into())
+        })?;
+        host.project_host_socket(host_sun_path, &self.guest_name(&self.bridge_sun_path))
+            .await
     }
 
     /// Returns shell-free `waypipe` command arguments for this plan.

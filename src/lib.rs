@@ -12,6 +12,7 @@ pub mod bpf_loader;
 pub mod conflict;
 pub mod crdt;
 pub mod ebpf_model;
+mod peer;
 mod telemetry;
 #[cfg(all(feature = "loader", target_os = "linux"))]
 mod unix_connect;
@@ -34,6 +35,7 @@ pub use crdt::{BindConflict, BoundListener, CrdtClock, CrdtListenerRecord, Endpo
 pub use ebpf_model::{
     EbpfHookError, SkStorageEntry, SockDiagRecord, SockStorageTracker, UnixSocketKind,
 };
+pub use peer::RemoteListener;
 pub use telemetry::{BIND_CONFLICTS_METRIC, BIND_CONFLICT_SPAN};
 #[cfg(all(feature = "loader", target_os = "linux"))]
 pub use unix_connect::UnixConnectError;
