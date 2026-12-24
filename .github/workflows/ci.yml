@@ -43,7 +43,7 @@ jobs:
       - run: cargo clippy --workspace --exclude sockbridge-ebpf --features loader --all-targets -- -D warnings
       - run: cargo test --workspace --exclude sockbridge-ebpf --features loader
 
-  # Builds the BPF objects, then loads and attaches them: once on the runner's own kernel, which boots without the BPF LSM, and once in a virtual machine that boots the same kernel with it.
+  # Builds the BPF objects, then loads and attaches them on the runner's own kernel, and in virtual machines that boot the same kernel with and without the BPF LSM, whichever of the two the runner has.
   ebpf:
     runs-on: ubuntu-latest
     env:
@@ -80,7 +80,7 @@ jobs:
           set -euo pipefail
           cargo test --features ebpf --test gate_m12_sockbridge --no-run --message-format=json \
             | jq --raw-output 'select(.executable != null and .target.name == "gate_m12_sockbridge") | "LIVE_TEST=" + .executable' >> "$GITHUB_ENV"
-      - name: Live tests without the BPF LSM
+      - name: Live tests on the kernel of the runner
         run: sudo FABRIC_LIVE_BPF=1 "$LIVE_TEST" --ignored --nocapture --test-threads=1
       - name: Install virtme-ng
         run: |
@@ -88,15 +88,17 @@ jobs:
           sudo apt-get install --yes --no-install-recommends virtme-ng qemu-system-x86 busybox-static
           sudo chmod a+r "/boot/vmlinuz-$(uname -r)"
           sudo chmod a+rw /dev/kvm
-      - name: Live tests with the BPF LSM
+      - name: Live tests with and without the BPF LSM
         run: |
           set -euo pipefail
           in_vm() {
-            vng --user root --cpus 2 --memory 2G --run "/boot/vmlinuz-$(uname -r)" \
-              --append 'lsm=landlock,lockdown,yama,integrity,apparmor,bpf' --exec "$1"
+            vng --user root --cpus 2 --memory 2G --run "/boot/vmlinuz-$(uname -r)" --append "lsm=$1" --exec "$2"
           }
-          if in_vm false; then
+          others=landlock,lockdown,yama,integrity,apparmor
+          if in_vm "$others" false; then
             echo "::error::the virtual machine does not report the exit status of its command"
             exit 1
           fi
-          in_vm "cat /sys/kernel/security/lsm; FABRIC_LIVE_BPF=1 $LIVE_TEST --ignored --nocapture --test-threads=1"
+          live="FABRIC_LIVE_BPF=1 $LIVE_TEST --ignored --nocapture --test-threads=1"
+          in_vm "$others,bpf" "grep --word-regexp bpf /sys/kernel/security/lsm && $live"
+          in_vm "$others" "! grep --word-regexp bpf /sys/kernel/security/lsm && $live"
