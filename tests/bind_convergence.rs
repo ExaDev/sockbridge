@@ -47,9 +47,14 @@ impl RouteTableSync for SessionRoutes {
 
 type Host = SockbridgeController<SessionRoutes>;
 
+/// Host ids are in the reverse order of the member ids, so that a mix-up of the two shows.
+fn host_id(id: u8) -> HostId {
+    HostId([!id; 32])
+}
+
 fn host(id: u8, routes: &SessionRoutes) -> Host {
     SockbridgeController::new(
-        HostId([id; 32]),
+        host_id(id),
         MemberId([id; 32]),
         routes.clone(),
         BindEnforcementMode::BpfLsmSocketBind,
@@ -92,7 +97,7 @@ async fn is_routed(routes: &SessionRoutes, entity: EntityId, endpoint: &Endpoint
 fn listener(id: u8, entity_id: EntityId, endpoint: &EndpointTuple) -> BoundListener {
     BoundListener {
         member_id: MemberId([id; 32]),
-        host_id: HostId([id; 32]),
+        host_id: host_id(id),
         entity_id,
         endpoint: endpoint.clone(),
     }
@@ -188,7 +193,7 @@ fn record(id: u8, endpoint: EndpointTuple, so_reuseport: bool) -> CrdtListenerRe
     CrdtListenerRecord {
         clock: CrdtClock {
             seq: 1,
-            host_id: HostId([id; 32]),
+            host_id: host_id(id),
         },
         member_id: MemberId([id; 32]),
         so_reuseport,

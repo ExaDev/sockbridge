@@ -171,8 +171,9 @@ mod unix_tests {
 
     use super::entity;
 
+    /// Host ids are in the reverse order of the member ids, so that a mix-up of the two shows.
     fn host(b: u8) -> HostId {
-        HostId([b; 32])
+        HostId([!b; 32])
     }
 
     fn bind_tcp_strict(addr: SocketAddr, v6only: Option<bool>) -> std::io::Result<Socket> {

@@ -13,8 +13,9 @@ fn entity(b: u8) -> EntityId {
     EntityId([b; 32])
 }
 
+/// Host ids are in the reverse order of the member ids, so that a mix-up of the two shows.
 fn host(b: u8) -> HostId {
-    HostId([b; 32])
+    HostId([!b; 32])
 }
 
 #[tokio::test]

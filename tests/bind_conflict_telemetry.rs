@@ -32,7 +32,8 @@ async fn a_conflict_is_counted_and_described_once() {
     };
     let hosts = [1, 2].map(|id| {
         SockbridgeController::new(
-            HostId([id; 32]),
+            // In the reverse order of the member ids, so that a mix-up of the two shows.
+            HostId([!id; 32]),
             MemberId([id; 32]),
             LocalRouteTableSync::default(),
             BindEnforcementMode::BpfLsmSocketBind,
@@ -60,10 +61,11 @@ async fn a_conflict_is_counted_and_described_once() {
         panic!("expected one span, got {finished:?}");
     };
     assert_eq!(span.name, BIND_CONFLICT_SPAN);
-    for (role, member, entity) in [("winner", "01", "a1"), ("loser", "02", "b2")] {
+    for (role, member, host, entity) in [("winner", "01", "fe", "a1"), ("loser", "02", "fd", "b2")]
+    {
         for (name, value) in [
             ("member_id", member.repeat(32)),
-            ("host_id", member.repeat(32)),
+            ("host_id", host.repeat(32)),
             ("entity_id", entity.repeat(32)),
             ("endpoint", "tcp://127.0.0.1:8080?v6only=false".into()),
         ] {

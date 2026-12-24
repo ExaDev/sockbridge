@@ -104,9 +104,14 @@ impl HostAdoptionBridge for Host {
 
 const FABRIC: FabricId = FabricId([0xAB; 5]);
 
+/// Host ids are in the reverse order of the member ids, so that a mix-up of the two shows.
+fn host_id(id: u8) -> HostId {
+    HostId([!id; 32])
+}
+
 fn controller(id: u8) -> SockbridgeController<LocalRouteTableSync> {
     SockbridgeController::new(
-        HostId([id; 32]),
+        host_id(id),
         MemberId([id; 32]),
         LocalRouteTableSync::default(),
         BindEnforcementMode::BpfLsmSocketBind,
@@ -143,7 +148,7 @@ async fn listen(
 async fn a_remote_listener_is_found_behind_the_mesh_address_of_its_entity() {
     let (here, there) = (controller(1), controller(2));
     let mesh = Mesh {
-        wakes_on: HostId([3; 32]),
+        wakes_on: host_id(3),
     };
     let shared = LoopbackScope::MeshShared;
     listen(&here, 0x10, ip("tcp", "127.0.0.1", 80, false), shared).await;
@@ -160,11 +165,11 @@ async fn a_remote_listener_is_found_behind_the_mesh_address_of_its_entity() {
         panic!("expected the listener on port 81 alone, got {found:?}");
     };
     assert_eq!(remote.listener.entity_id, EntityId([0x20; 32]));
-    assert_eq!(remote.listener.host_id, HostId([2; 32]));
+    assert_eq!(remote.listener.host_id, host_id(2));
     assert_eq!(remote.wg_vip, "fd00:ab::20".parse::<Ipv6Addr>().unwrap());
 
     let woken = remote.clone().wake(&mesh).await.unwrap();
-    assert_eq!(woken.listener.host_id, HostId([3; 32]));
+    assert_eq!(woken.listener.host_id, host_id(3));
     assert_eq!(woken.wg_vip, remote.wg_vip);
     assert_eq!(woken.listener.endpoint, remote.listener.endpoint);
 }
@@ -172,7 +177,7 @@ async fn a_remote_listener_is_found_behind_the_mesh_address_of_its_entity() {
 #[tokio::test]
 async fn a_remote_listener_appears_at_the_loopback_addresses_it_covers() {
     let mesh = Mesh {
-        wakes_on: HostId([2; 32]),
+        wakes_on: host_id(2),
     };
     let (v4, v6) = ("127.0.0.1:80", "[::1]:80");
     for (endpoint, expected) in [
