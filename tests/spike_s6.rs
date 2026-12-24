@@ -6,7 +6,7 @@ use fabric_schema::identity::{EntityId, HostId, MemberId};
 use fabric_traits::{EndpointTuple, FabricError, ListenerState, LoopbackScope, RouteTableSync};
 use sockbridge::{
     BindEnforcementMode, CrdtClock, CrdtListenerRecord, EndpointCrdt, LocalRouteTableSync,
-    SockDiagRecord, SockbridgeController,
+    SockDiagRecord, SockbridgeController, UnixBind, UnixSocketKind,
 };
 
 fn entity(b: u8) -> EntityId {
@@ -175,19 +175,22 @@ async fn spike_s6_four_sentinel_unix_waypipe_diag_and_crdt_isolation() {
     let addrs = ctrl.sentinel_addrs("tcp", 5000).unwrap();
     assert_eq!(addrs.len(), 4);
 
-    // 2. fexit/unix_bind + CGROUP_SOCK_ADDR bpf_sock_addr_set_sun_path for direct waypipe sockets!
+    // 2. fexit/unix_bind, not yet ready, + CGROUP_SOCK_ADDR bpf_sock_addr_set_sun_path for direct waypipe sockets!
     assert_eq!(
         ctrl.bind_unix_socket(
-            20,
-            e1,
-            "/tmp/wayland-0",
+            UnixBind {
+                sock_cookie: 20,
+                entity_id: e1,
+                sun_path: "/tmp/wayland-0",
+                abstract_ns: false,
+                kind: UnixSocketKind::Stream,
+                scope: LoopbackScope::MeshShared,
+            },
             Some("/run/fabric/waypipe-e1.sock"),
-            false,
-            LoopbackScope::MeshShared
         )
         .await
         .unwrap(),
-        1
+        0
     );
     assert_eq!(
         ctrl.rewrite_unix_connect_path("/tmp/wayland-0"),

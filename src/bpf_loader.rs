@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::conflict::BindEnforcementMode;
+use crate::ebpf_model::UnixSocketKind;
 use crate::unix_connect::{UnixConnect, UnixConnectError};
 use crate::waypipe::{WaypipeError, WaypipePlan};
 use aya::maps::{HashMap, MapData, MapError, PerCpuArray, RingBuf};
@@ -12,9 +13,10 @@ use aya::programs::{CgroupAttachMode, CgroupSock, CgroupSockopt, FEntry, FExit, 
 use aya::{Btf, Ebpf, EbpfError};
 use fabric_traits::EndpointTuple;
 use sockbridge_common::{
-    BindKey, BoundAddr, ReservedBind, ReservedBinds, SockState, UnixEvent, UnixRewriteKey,
-    COUNTER_ESTABLISHED, COUNTER_SLOTS, LISTEN_SLOTS, OWNER_ELSEWHERE, PROTO_TCP, PROTO_UDP,
-    RESERVED_BINDS_PER_PORT,
+    BindKey, BoundAddr, ReservedBind, ReservedBinds, SockState, SunPathBuf, UnixEvent,
+    UnixRewriteKey, COUNTER_ESTABLISHED, COUNTER_SLOTS, LISTEN_SLOTS, OWNER_ELSEWHERE, PROTO_TCP,
+    PROTO_UDP, RESERVED_BINDS_PER_PORT, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM, SUN_PATH_LEN,
+    UNIX_EVENT_BOUND, UNIX_EVENT_LISTENING, UNIX_EVENT_RELEASED,
 };
 use thiserror::Error;
 
@@ -80,6 +82,8 @@ pub enum BpfLoaderError {
     UnixConnectUnavailable,
     #[error("`bpf` is not in the active `lsm=` list, so bind reservations would not be enforced")]
     BpfLsmInactive,
+    #[error("the EVENTS ring buffer holds an event this loader does not know: {0:?}")]
+    UnknownEvent(Vec<u8>),
     #[error("only a TCP or UDP address with a port can be reserved, not {0:?}")]
     UnsupportedEndpoint(EndpointTuple),
     #[error("no room to reserve {0:?}: its port already holds {RESERVED_BINDS_PER_PORT} binds")]
@@ -96,8 +100,14 @@ pub enum BpfLoaderError {
 /// An `AF_UNIX` event decoded from the ring buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnixBpfEvent {
-    /// `fexit/unix_bind` succeeded for the `struct socket` at `sock`.
-    Bound { sock: u64, sun_path: Vec<u8> },
+    /// `fexit/unix_bind` succeeded for the `struct socket` at `sock`. `sun_path` starts with NUL for an abstract name and is empty when the kernel chose the name.
+    Bound {
+        sock: u64,
+        kind: UnixSocketKind,
+        sun_path: Vec<u8>,
+    },
+    /// `fexit/unix_listen` succeeded for the `struct socket` at `sock`, which accepts connections from now on.
+    Listening { sock: u64 },
     /// `fentry/unix_release` for the `struct socket` at `sock`.
     Released { sock: u64 },
 }
@@ -114,6 +124,35 @@ pub fn bpf_lsm_active() -> bool {
     std::fs::read_to_string("/sys/kernel/security/lsm")
         .map(|s| s.split(',').any(|lsm| lsm.trim() == "bpf"))
         .unwrap_or(false)
+}
+
+/// Reads the bytes of a [`UnixEvent`]. `None` when they are not one the programs emit.
+fn decode_unix_event(raw: &[u8]) -> Option<UnixBpfEvent> {
+    const _: () = assert!(size_of::<UnixEvent>() == 16 + size_of::<SunPathBuf>());
+    let (kind, rest) = raw.split_first_chunk::<4>()?;
+    let (sock_type, rest) = rest.split_first_chunk::<4>()?;
+    let (sock, sun_path) = rest.split_first_chunk::<8>()?;
+    let (path, len) = sun_path.split_first_chunk::<SUN_PATH_LEN>()?;
+    let sock = u64::from_ne_bytes(*sock);
+    match u32::from_ne_bytes(*kind) {
+        UNIX_EVENT_BOUND => {
+            let kind = match i16::try_from(u32::from_ne_bytes(*sock_type)).ok()? {
+                SOCK_STREAM => UnixSocketKind::Stream,
+                SOCK_SEQPACKET => UnixSocketKind::SeqPacket,
+                SOCK_DGRAM => UnixSocketKind::Datagram,
+                _ => return None,
+            };
+            let len = u32::from_ne_bytes(*len.first_chunk()?) as usize;
+            Some(UnixBpfEvent::Bound {
+                sock,
+                kind,
+                sun_path: path.get(..len)?.to_vec(),
+            })
+        }
+        UNIX_EVENT_LISTENING => Some(UnixBpfEvent::Listening { sock }),
+        UNIX_EVENT_RELEASED => Some(UnixBpfEvent::Released { sock }),
+        _ => None,
+    }
 }
 
 /// Who may bind a reserved address.
@@ -272,18 +311,21 @@ impl SockbridgeBpf {
             BindEnforcementMode::FourSocketSentinel
         };
 
-        let fexit: &mut FExit = ebpf
-            .program_mut("sb_unix_bind")
-            .ok_or(BpfLoaderError::Missing {
-                kind: "program",
-                name: "sb_unix_bind",
-            })?
-            .try_into()
-            .map_err(program_err("sb_unix_bind"))?;
-        fexit
-            .load("unix_bind", &btf)
-            .map_err(program_err("sb_unix_bind"))?;
-        fexit.attach().map_err(program_err("sb_unix_bind"))?;
+        for (name, function) in [
+            ("sb_unix_bind", "unix_bind"),
+            ("sb_unix_listen", "unix_listen"),
+        ] {
+            let fexit: &mut FExit = ebpf
+                .program_mut(name)
+                .ok_or(BpfLoaderError::Missing {
+                    kind: "program",
+                    name,
+                })?
+                .try_into()
+                .map_err(program_err(name))?;
+            fexit.load(function, &btf).map_err(program_err(name))?;
+            fexit.attach().map_err(program_err(name))?;
+        }
 
         let fentry: &mut FEntry = ebpf
             .program_mut("sb_unix_release")
@@ -459,29 +501,10 @@ impl SockbridgeBpf {
         let mut ring = RingBuf::try_from(map).map_err(map_err("EVENTS"))?;
         let mut events = Vec::new();
         while let Some(item) = ring.next() {
-            let Some(raw) = item.get(..size_of::<UnixEvent>()) else {
-                continue;
-            };
-            let kind = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
-            let sock = u64::from_ne_bytes([
-                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-            ]);
-            let path = &raw[16..16 + sockbridge_common::SUN_PATH_LEN];
-            events.push(match kind {
-                sockbridge_common::UNIX_EVENT_BOUND => {
-                    let end = if path.first() == Some(&0) {
-                        // Abstract name: the length is not NUL-terminated, keep up to the last non-NUL.
-                        path.iter().rposition(|b| *b != 0).map_or(1, |i| i + 1)
-                    } else {
-                        path.iter().position(|b| *b == 0).unwrap_or(path.len())
-                    };
-                    UnixBpfEvent::Bound {
-                        sock,
-                        sun_path: path[..end].to_vec(),
-                    }
-                }
-                _ => UnixBpfEvent::Released { sock },
-            });
+            events.push(
+                decode_unix_event(&item)
+                    .ok_or_else(|| BpfLoaderError::UnknownEvent(item.to_vec()))?,
+            );
         }
         Ok(events)
     }

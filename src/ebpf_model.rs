@@ -1,5 +1,5 @@
 //! Pure-Rust `aya` CO-RE eBPF hook model for `BPF_MAP_TYPE_SK_STORAGE`, `TCP_LISTEN_CB`/`STATE_CB`,
-//! UDP `POST_BIND`/`INET_SOCK_RELEASE`, `BPF_CGROUP_SETSOCKOPT`, `TRACING` `fexit/unix_bind`,
+//! UDP `POST_BIND`/`INET_SOCK_RELEASE`, `BPF_CGROUP_SETSOCKOPT`, `TRACING` `fexit/unix_bind` and `fexit/unix_listen`,
 //! `CGROUP_SOCK_ADDR` `bpf_sock_addr_set_sun_path` (`waypipe`), and `NETLINK_SOCK_DIAG`.
 
 use std::collections::BTreeMap;
@@ -16,6 +16,24 @@ pub enum EbpfHookError {
     UnknownCookie(u64),
     #[error("unix socket bind path rewrite rejected: empty target")]
     EmptyUnixPath,
+}
+
+/// Type of an `AF_UNIX` socket, which decides when it is ready for its peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnixSocketKind {
+    Stream,
+    SeqPacket,
+    Datagram,
+}
+
+impl UnixSocketKind {
+    /// Whether peers can reach the socket once it is bound. The other kinds refuse connections until `listen(2)`.
+    pub const fn is_ready_when_bound(self) -> bool {
+        match self {
+            Self::Datagram => true,
+            Self::Stream | Self::SeqPacket => false,
+        }
+    }
 }
 
 /// Per-socket state mirrored in `BPF_MAP_TYPE_SK_STORAGE`.
@@ -203,26 +221,50 @@ impl SockStorageTracker {
         Some((entry.entity_id, ep, new_cnt))
     }
 
-    /// `TRACING` `fexit/unix_bind`: tracks bound `AF_UNIX` socket in `SK_STORAGE`.
+    /// `TRACING` `fexit/unix_bind`: tracks the bound `AF_UNIX` socket, and counts it as a listener when its kind needs no `listen(2)`. Returns the listeners now on the name.
     pub fn on_fexit_unix_bind(
         &mut self,
         sock_cookie: u64,
         entity_id: EntityId,
         sun_path: &str,
         abstract_ns: bool,
+        kind: UnixSocketKind,
         loopback_scope: LoopbackScope,
     ) -> u32 {
         self.bound_unix_paths
             .insert(sock_cookie, (entity_id, sun_path.to_string()));
-        self.on_tcp_listen(
+        let endpoint = EndpointTuple::Unix {
+            sun_path: sun_path.to_string(),
+            abstract_ns,
+        };
+        if kind.is_ready_when_bound() {
+            return self.on_tcp_listen(sock_cookie, entity_id, endpoint, loopback_scope);
+        }
+        let ready = self.active_listen_count(entity_id, &endpoint);
+        self.entries.insert(
             sock_cookie,
-            entity_id,
-            EndpointTuple::Unix {
-                sun_path: sun_path.to_string(),
-                abstract_ns,
+            SkStorageEntry {
+                sock_cookie,
+                entity_id,
+                is_registered_listener: false,
+                so_reuseport: false,
+                so_reuseaddr: false,
+                ipv6_v6only: false,
+                bound_endpoint: Some(endpoint),
+                is_accepted_child: false,
+                established: false,
+                loopback_scope,
             },
-            loopback_scope,
-        )
+        );
+        ready
+    }
+
+    /// `TRACING` `fexit/unix_listen`: counts the bound socket as a listener, once however often it listens. Returns the listeners now on its name, or `None` for a socket whose bind was not tracked.
+    pub fn on_fexit_unix_listen(&mut self, sock_cookie: u64) -> Option<u32> {
+        let entry = self.entries.get(&sock_cookie)?;
+        let (entity_id, loopback_scope) = (entry.entity_id, entry.loopback_scope);
+        let endpoint = entry.bound_endpoint.clone()?;
+        Some(self.on_tcp_listen(sock_cookie, entity_id, endpoint, loopback_scope))
     }
 
     /// `TRACING` `fentry/unix_release`: clears bound `AF_UNIX` path on close.

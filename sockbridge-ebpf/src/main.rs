@@ -9,12 +9,13 @@
 //! | `sb_post_bind4`, `sb_post_bind6` | `cgroup/post_bind4`, `cgroup/post_bind6` | UDP `POST_BIND` registers a listener |
 //! | `sb_sock_release` | `cgroup/sock_release` | `INET_SOCK_RELEASE` unregisters a listener or established socket |
 //! | `sb_socket_bind` | `lsm/socket_bind` | returns `-EADDRINUSE` for an address reserved by another cgroup or host, honouring the address family, `IPV6_V6ONLY` and `SO_REUSEPORT` |
-//! | `sb_unix_bind`, `sb_unix_release` | `fexit/unix_bind`, `fentry/unix_release` | `AF_UNIX` bind and release events on a ring buffer |
+//! | `sb_unix_bind`, `sb_unix_listen`, `sb_unix_release` | `fexit/unix_bind`, `fexit/unix_listen`, `fentry/unix_release` | `AF_UNIX` bind, listen and release events on a ring buffer |
 //! | `sb_connect_unix` | `cgroup/connect_unix` | `bpf_sock_addr_set_sun_path` redirect for `waypipe` display sockets |
 
 use core::{
     ffi::c_void,
-    ptr::{addr_of, null_mut},
+    mem::MaybeUninit,
+    ptr::{addr_of, addr_of_mut, null, null_mut},
 };
 
 use aya_ebpf::{
@@ -31,9 +32,11 @@ use aya_ebpf::{
 };
 use sockbridge_common::{
     BindKey, BoundAddr, ReservedBinds, SockState, UnixEvent, AF_INET, AF_INET6,
-    COUNTER_ESTABLISHED, COUNTER_SLOTS, LISTEN_SLOTS, PROTO_TCP, PROTO_UDP, SUN_PATH_LEN,
-    UNIX_EVENT_BOUND, UNIX_EVENT_RELEASED,
+    COUNTER_ESTABLISHED, COUNTER_SLOTS, LISTEN_SLOTS, PROTO_TCP, PROTO_UDP, SOCK_DGRAM,
+    SOCK_STREAM, UNIX_EVENT_BOUND, UNIX_EVENT_LISTENING, UNIX_EVENT_RELEASED,
 };
+
+mod sun_path;
 
 const EADDRINUSE: i32 = 98;
 const AF_UNSPEC: u16 = 0;
@@ -45,9 +48,6 @@ const SOCKADDR_IN_LEN: i32 = 16;
 const SIN6_ADDR: usize = 8;
 /// `SIN6_LEN_RFC2133`, the least length the kernel accepts for an IPv6 bind.
 const SOCKADDR_IN6_LEN: i32 = 24;
-
-const SOCK_STREAM: i16 = 1;
-const SOCK_DGRAM: i16 = 2;
 
 const SOL_SOCKET: i32 = 1;
 const SO_REUSEADDR: i32 = 2;
@@ -91,7 +91,7 @@ struct Socket {
     sk: *mut c_void,
 }
 
-/// `AF_UNIX` bind and release events for the userspace `SockStorageTracker`.
+/// `AF_UNIX` bind, listen and release events for the userspace `SockStorageTracker`.
 #[btf_map]
 static EVENTS: RingBuf<UnixEvent, 262144> = RingBuf::new();
 
@@ -312,44 +312,45 @@ pub fn sb_socket_bind(ctx: LsmContext) -> i32 {
     }
 }
 
+/// Queues the event `kind` of `sock`. `address` is the `struct sockaddr_un` and its length for a bind and null with length 0 for the others.
 #[inline(always)]
-unsafe fn emit_unix_event(kind: u32, sock: u64, address: *const u8) {
-    let mut event = UnixEvent {
-        kind,
-        pad: 0,
-        sock,
-        sun_path: [0; SUN_PATH_LEN],
-        tail: [0; 4],
-    };
-    if kind == UNIX_EVENT_BOUND {
-        // `sockaddr_un` is `sa_family_t` (2 bytes) followed by `sun_path`; the kernel already copied
-        // it into a `sockaddr_storage`, so reading `SUN_PATH_LEN` bytes stays inside that buffer.
-        match bpf_probe_read_kernel(address.add(2).cast::<[u8; SUN_PATH_LEN]>()) {
-            Ok(path) => event.sun_path = path,
-            Err(_) => return,
-        }
-    }
-    let _ = EVENTS.output(&event, 0);
+unsafe fn emit_unix_event(kind: u32, sock: *const Socket, address: *const u8, address_len: i32) {
+    let mut event = MaybeUninit::<UnixEvent>::uninit();
+    let event = event.as_mut_ptr();
+    (*event).kind = kind;
+    (*event).sock_type = (*sock).kind as u32;
+    (*event).sock = sock as u64;
+    // Without a name this leaves the path empty, which is what the event means then.
+    sun_path::read_sun_path(addr_of_mut!((*event).sun_path), address, address_len as u32);
+    let _ = EVENTS.output(&*event, 0);
 }
 
+/// `unix_bind(struct socket *sock, struct sockaddr *uaddr, int addr_len)`; the return value follows the arguments.
 #[fexit(function = "unix_bind")]
 pub fn sb_unix_bind(ctx: FExitContext) -> i32 {
     unsafe {
-        // `unix_bind(struct socket *sock, struct sockaddr *uaddr, int addr_len)`; the return value
-        // follows the three arguments.
-        let ret: i32 = ctx.arg(3);
-        if ret == 0 {
-            emit_unix_event(UNIX_EVENT_BOUND, ctx.arg::<u64>(0), ctx.arg::<*const u8>(1));
+        if ctx.arg::<i32>(3) == 0 {
+            emit_unix_event(UNIX_EVENT_BOUND, ctx.arg(0), ctx.arg(1), ctx.arg(2));
         }
     }
     0
 }
 
-/// `unix_release(struct socket *)` receives the same pointer as `unix_bind`, so bind and release
-/// events correlate without reading `struct socket` fields (which would need CO-RE offsets).
+/// `unix_listen(struct socket *sock, int backlog)`. A stream or seqpacket socket refuses connections until this succeeds, so its bind alone does not make it ready.
+#[fexit(function = "unix_listen")]
+pub fn sb_unix_listen(ctx: FExitContext) -> i32 {
+    unsafe {
+        if ctx.arg::<i32>(2) == 0 {
+            emit_unix_event(UNIX_EVENT_LISTENING, ctx.arg(0), null(), 0);
+        }
+    }
+    0
+}
+
+/// `unix_release(struct socket *sock)`.
 #[fentry(function = "unix_release")]
 pub fn sb_unix_release(ctx: FEntryContext) -> i32 {
-    unsafe { emit_unix_event(UNIX_EVENT_RELEASED, ctx.arg::<u64>(0), core::ptr::null()) };
+    unsafe { emit_unix_event(UNIX_EVENT_RELEASED, ctx.arg(0), null(), 0) };
     0
 }
 

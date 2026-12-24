@@ -4,7 +4,7 @@
 //! Coordinates:
 //! - `BPF_MAP_TYPE_SK_STORAGE` (`is_registered_listener`, `active_listen_count`, `established_sock_count`)
 //! - `lsm/socket_bind` (`CONFIG_BPF_LSM=y`) and 4-socket sentinel `-EADDRINUSE` conflict exclusion
-//! - Dual-stack `::` `v6only=0/1`, `port=0`, `SO_REUSEPORT`, `fexit/unix_bind`, `waypipe` `sun_path` rewrite
+//! - Dual-stack `::` `v6only=0/1`, `port=0`, `SO_REUSEPORT`, `fexit/unix_bind`, `fexit/unix_listen` readiness, `waypipe` `sun_path` rewrite
 //! - `NETLINK_SOCK_DIAG` restore & causal CRDT endpoint replication over [`RouteTableSync`], where an address bound on several hosts converges on the listener with the lowest `member_id`
 
 #[cfg(all(feature = "loader", target_os = "linux"))]
@@ -31,7 +31,9 @@ use fabric_traits::{
 pub use bpf_loader::{BindOwner, BpfLoaderError, BpfObjects, SockbridgeBpf, UnixBpfEvent};
 pub use conflict::{BindConflictEnforcer, BindEnforcementMode, FourSocketSentinelBinding};
 pub use crdt::{BindConflict, BoundListener, CrdtClock, CrdtListenerRecord, EndpointCrdt};
-pub use ebpf_model::{EbpfHookError, SkStorageEntry, SockDiagRecord, SockStorageTracker};
+pub use ebpf_model::{
+    EbpfHookError, SkStorageEntry, SockDiagRecord, SockStorageTracker, UnixSocketKind,
+};
 pub use telemetry::{BIND_CONFLICTS_METRIC, BIND_CONFLICT_SPAN};
 #[cfg(all(feature = "loader", target_os = "linux"))]
 pub use unix_connect::UnixConnectError;
@@ -39,6 +41,17 @@ pub use waypipe::{WaypipeError, WaypipePlan, WaypipeRole};
 
 /// Crate revision aligned with Milestone M12 (B6: compiled `aya-ebpf` programs and `waypipe` wiring).
 pub const CONTRACT_REVISION: &str = "m12-sockbridge-b6";
+
+/// An `AF_UNIX` socket that `fexit/unix_bind` saw bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnixBind<'a> {
+    pub sock_cookie: u64,
+    pub entity_id: EntityId,
+    pub sun_path: &'a str,
+    pub abstract_ns: bool,
+    pub kind: UnixSocketKind,
+    pub scope: LoopbackScope,
+}
 
 /// Full `sockbridge` dataplane + CRDT controller driving any [`RouteTableSync`] control plane.
 #[derive(Debug)]
@@ -134,6 +147,18 @@ impl<S: RouteTableSync> SockbridgeController<S> {
             .map_err(|_| FabricError::InvalidState("crdt lock poisoned".into()))
     }
 
+    fn lock_tracker(&self) -> FabricResult<std::sync::MutexGuard<'_, SockStorageTracker>> {
+        self.tracker
+            .lock()
+            .map_err(|_| FabricError::InvalidState("tracker lock poisoned".into()))
+    }
+
+    fn lock_enforcer(&self) -> FabricResult<std::sync::MutexGuard<'_, BindConflictEnforcer>> {
+        self.enforcer
+            .lock()
+            .map_err(|_| FabricError::InvalidState("enforcer lock poisoned".into()))
+    }
+
     fn lock_settled(&self) -> FabricResult<std::sync::MutexGuard<'_, Vec<BindConflict>>> {
         self.settled
             .lock()
@@ -159,10 +184,7 @@ impl<S: RouteTableSync> SockbridgeController<S> {
                 .map(|record| (record.state.endpoint.clone(), record.so_reuseport))
                 .collect()
         };
-        self.enforcer
-            .lock()
-            .map_err(|_| FabricError::InvalidState("enforcer lock poisoned".into()))?
-            .set_replicated(replicated);
+        self.lock_enforcer()?.set_replicated(replicated);
         self.settle_conflicts().await
     }
 
@@ -243,10 +265,7 @@ impl<S: RouteTableSync> SockbridgeController<S> {
     ) -> FabricResult<(EndpointTuple, u32)> {
         let port_zero = matches!(tuple, EndpointTuple::Ip { port: 0, .. });
         let assigned = {
-            let mut enf = self
-                .enforcer
-                .lock()
-                .map_err(|_| FabricError::InvalidState("enforcer lock poisoned".into()))?;
+            let mut enf = self.lock_enforcer()?;
             enf.try_bind(entity_id, tuple.clone(), so_reuseport, scope)?
         };
 
@@ -266,10 +285,7 @@ impl<S: RouteTableSync> SockbridgeController<S> {
         };
 
         let count = {
-            let mut tr = self
-                .tracker
-                .lock()
-                .map_err(|_| FabricError::InvalidState("tracker lock poisoned".into()))?;
+            let mut tr = self.lock_tracker()?;
             tr.on_cgroup_setsockopt(sock_cookie, entity_id, Some(so_reuseport), None, None);
             tr.on_tcp_listen(sock_cookie, entity_id, published.clone(), scope)
         };
@@ -287,28 +303,26 @@ impl<S: RouteTableSync> SockbridgeController<S> {
 
     /// Record child `accept(2)` connection in `SK_STORAGE` (must NOT increment `listen_refcount`).
     pub fn accept_connection(&self, child_cookie: u64, entity_id: EntityId) -> FabricResult<()> {
-        let mut tr = self
-            .tracker
-            .lock()
-            .map_err(|_| FabricError::InvalidState("tracker lock poisoned".into()))?;
+        let mut tr = self.lock_tracker()?;
         tr.on_accept_child(child_cookie, entity_id);
         Ok(())
     }
 
     /// Close or `shutdown(2)` socket cookie cleanly, decrementing `listen_refcount` (`2 -> 1 -> 0`)
-    /// only when it was a registered listener, and publishing tombstone when `0`.
+    /// only when it was a registered listener, and publishing tombstone when `0`. An `AF_UNIX` socket that was bound but never listened only gives up its name.
     pub async fn release_socket(&self, sock_cookie: u64) -> FabricResult<Option<u32>> {
-        let released = {
-            let mut tr = self
-                .tracker
-                .lock()
-                .map_err(|_| FabricError::InvalidState("tracker lock poisoned".into()))?;
-            let options = tr
-                .get_entry(sock_cookie)
-                .map(|entry| (entry.loopback_scope, entry.so_reuseport));
-            options.zip(tr.on_sock_close_or_release(sock_cookie))
+        let (entry, released) = {
+            let mut tr = self.lock_tracker()?;
+            let entry = tr.get_entry(sock_cookie).cloned();
+            (entry, tr.on_sock_close_or_release(sock_cookie))
         };
-        let Some(((loopback_scope, so_reuseport), (entity_id, ep, new_cnt))) = released else {
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let Some((entity_id, ep, new_cnt)) = released else {
+            if let Some(name) = &entry.bound_endpoint {
+                self.lock_enforcer()?.release_bind(entry.entity_id, name);
+            }
             return Ok(None);
         };
         if new_cnt == 0 {
@@ -321,56 +335,105 @@ impl<S: RouteTableSync> SockbridgeController<S> {
             endpoint: ep,
             listen_refcount: new_cnt,
             is_registered_listener: new_cnt > 0,
-            loopback_scope,
+            loopback_scope: entry.loopback_scope,
         };
-        self.publish_listener(listener, so_reuseport).await?;
+        self.publish_listener(listener, entry.so_reuseport).await?;
         self.settle_conflicts().await?;
         Ok(Some(new_cnt))
     }
 
-    /// Handle `TRACING` `fexit/unix_bind` + register optional `waypipe` `sun_path` rewrite.
+    /// Handles `TRACING` `fexit/unix_bind`: reserves the name, registers the optional `waypipe` rewrite of it to `bridge_sun_path`, and publishes the socket when its kind is ready once bound. A stream or seqpacket socket is published by [`Self::listen_unix_socket`].
+    ///
+    /// Returns the number of ready listeners on the name.
     pub async fn bind_unix_socket(
         &self,
-        sock_cookie: u64,
-        entity_id: EntityId,
-        guest_sun_path: &str,
+        bind: UnixBind<'_>,
         bridge_sun_path: Option<&str>,
-        abstract_ns: bool,
-        scope: LoopbackScope,
     ) -> FabricResult<u32> {
-        let ep = EndpointTuple::Unix {
-            sun_path: guest_sun_path.to_string(),
-            abstract_ns,
+        let endpoint = EndpointTuple::Unix {
+            sun_path: bind.sun_path.to_string(),
+            abstract_ns: bind.abstract_ns,
         };
-        {
-            let mut enf = self
-                .enforcer
-                .lock()
-                .map_err(|_| FabricError::InvalidState("enforcer lock poisoned".into()))?;
-            enf.try_bind(entity_id, ep.clone(), false, scope)?;
+        self.lock_enforcer()?
+            .try_bind(bind.entity_id, endpoint.clone(), false, bind.scope)?;
+        if bind.kind.is_ready_when_bound() {
+            let published = self
+                .sync
+                .publish_bind(bind.entity_id, endpoint.clone(), false)
+                .await;
+            if let Err(refused) = published {
+                self.lock_enforcer()?
+                    .release_bind(bind.entity_id, &endpoint);
+                return Err(refused);
+            }
         }
-        self.sync.publish_bind(entity_id, ep.clone(), false).await?;
-
-        let cnt = {
-            let mut tr = self
-                .tracker
-                .lock()
-                .map_err(|_| FabricError::InvalidState("tracker lock poisoned".into()))?;
+        let ready = {
+            let mut tracker = self.lock_tracker()?;
             if let Some(target) = bridge_sun_path {
-                tr.register_sun_path_rewrite(guest_sun_path, target)
+                tracker
+                    .register_sun_path_rewrite(bind.sun_path, target)
                     .map_err(|e| FabricError::InvalidState(e.to_string()))?;
             }
-            tr.on_fexit_unix_bind(sock_cookie, entity_id, guest_sun_path, abstract_ns, scope)
+            tracker.on_fexit_unix_bind(
+                bind.sock_cookie,
+                bind.entity_id,
+                bind.sun_path,
+                bind.abstract_ns,
+                bind.kind,
+                bind.scope,
+            )
         };
+        if bind.kind.is_ready_when_bound() {
+            let listener = ListenerState {
+                entity_id: bind.entity_id,
+                endpoint,
+                listen_refcount: ready,
+                is_registered_listener: true,
+                loopback_scope: bind.scope,
+            };
+            self.publish_listener(listener, false).await?;
+        }
+        Ok(ready)
+    }
+
+    /// Handles `TRACING` `fexit/unix_listen`: publishes the bound socket, which accepts connections from now on. A repeated `listen(2)` publishes nothing.
+    ///
+    /// Returns the number of ready listeners on the name.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricError::NotFound`] for a socket whose bind did not go through [`Self::bind_unix_socket`], and whatever the route table refuses the name with.
+    pub async fn listen_unix_socket(&self, sock_cookie: u64) -> FabricResult<u32> {
+        let not_bound =
+            || FabricError::NotFound(format!("socket {sock_cookie} has no tracked AF_UNIX bind"));
+        let (entity_id, endpoint, loopback_scope) = {
+            let tracker = self.lock_tracker()?;
+            let entry = tracker.get_entry(sock_cookie).ok_or_else(not_bound)?;
+            let endpoint = match &entry.bound_endpoint {
+                Some(endpoint @ EndpointTuple::Unix { .. }) => endpoint.clone(),
+                _ => return Err(not_bound()),
+            };
+            if entry.is_registered_listener {
+                return Ok(tracker.active_listen_count(entry.entity_id, &endpoint));
+            }
+            (entry.entity_id, endpoint, entry.loopback_scope)
+        };
+        self.sync
+            .publish_bind(entity_id, endpoint.clone(), false)
+            .await?;
+        let ready = self
+            .lock_tracker()?
+            .on_fexit_unix_listen(sock_cookie)
+            .ok_or_else(not_bound)?;
         let listener = ListenerState {
             entity_id,
-            endpoint: ep,
-            listen_refcount: cnt,
+            endpoint,
+            listen_refcount: ready,
             is_registered_listener: true,
-            loopback_scope: scope,
+            loopback_scope,
         };
         self.publish_listener(listener, false).await?;
-        Ok(cnt)
+        Ok(ready)
     }
 
     pub fn rewrite_unix_connect_path(&self, guest_sun_path: &str) -> String {
@@ -382,20 +445,14 @@ impl<S: RouteTableSync> SockbridgeController<S> {
 
     /// Hydrate eBPF/tracker state via one-shot `NETLINK_SOCK_DIAG` after VM restore / `template-ready`, and publish the listeners found, which the kernel holds already.
     pub async fn restore_from_sock_diag(&self, records: &[SockDiagRecord]) -> FabricResult<()> {
-        self.tracker
-            .lock()
-            .map_err(|_| FabricError::InvalidState("tracker lock poisoned".into()))?
-            .hydrate_from_sock_diag(records);
+        self.lock_tracker()?.hydrate_from_sock_diag(records);
         for rec in records.iter().filter(|rec| rec.is_listening) {
-            self.enforcer
-                .lock()
-                .map_err(|_| FabricError::InvalidState("enforcer lock poisoned".into()))?
-                .hold(
-                    rec.entity_id,
-                    rec.endpoint.clone(),
-                    rec.so_reuseport,
-                    rec.loopback_scope,
-                )?;
+            self.lock_enforcer()?.hold(
+                rec.entity_id,
+                rec.endpoint.clone(),
+                rec.so_reuseport,
+                rec.loopback_scope,
+            )?;
             let listener = ListenerState {
                 entity_id: rec.entity_id,
                 endpoint: rec.endpoint.clone(),
