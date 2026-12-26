@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread;
 
 use sockbridge::guest::{LoopbackBridge, PeerDialer, RouteError, RouteErrorCause};
@@ -19,10 +20,21 @@ impl PeerDialer for Direct {
     }
 }
 
-/// A loopback address that nothing listens on.
+/// Binds a socket that shares its address with nothing, not even with the connections in `TIME_WAIT` that `SO_REUSEADDR` would allow.
+fn bind_exclusively(addr: SocketAddr) -> io::Result<()> {
+    let domain = socket2::Domain::for_address(addr);
+    socket2::Socket::new(domain, socket2::Type::STREAM, None)?.bind(&addr.into())
+}
+
+/// A loopback address that nothing uses. No other call returns its port, and it lies below the ports that the system chooses from, so no socket bound to port 0 takes it either.
 fn free_addr(ip: &str) -> SocketAddr {
-    let listener = TcpListener::bind((ip, 0)).unwrap();
-    listener.local_addr().unwrap()
+    static NEXT: AtomicU16 = AtomicU16::new(20_000);
+    loop {
+        let addr = SocketAddr::new(ip.parse().unwrap(), NEXT.fetch_add(1, Ordering::Relaxed));
+        if bind_exclusively(addr).is_ok() {
+            return addr;
+        }
+    }
 }
 
 /// Starts a peer that reads a request to its end and only then answers with its name and the request.
@@ -100,14 +112,6 @@ fn a_routed_address_is_taken_and_a_dropped_one_is_free_at_once() {
     let taken = TcpListener::bind(dropped).unwrap_err();
     assert_eq!(taken.kind(), io::ErrorKind::AddrInUse);
 
-    let bind_exclusively = |addr: SocketAddr| {
-        let socket = socket2::Socket::new(
-            socket2::Domain::for_address(addr),
-            socket2::Type::STREAM,
-            None,
-        )?;
-        socket.bind(&addr.into())
-    };
     assert_all_set(bridge.set_routes(routes(&[(kept, peer)])));
     bind_exclusively(dropped).unwrap();
     drop(bridge);
