@@ -171,6 +171,41 @@ async fn a_replicated_listener_refuses_a_later_bind() {
     listen(&low, 4, entity(3), &tcp("127.0.0.1", 8080)).unwrap();
 }
 
+#[tokio::test]
+async fn an_isolated_listener_leaves_its_address_to_the_other_hosts() {
+    let routes = LocalRouteTableSync::default();
+    let (low, high) = (host(1, &routes), host(2, &routes));
+    let (endpoint, scope) = (tcp("127.0.0.1", 8080), LoopbackScope::Isolated);
+    low.bind_and_listen_tcp(1, entity(1), endpoint.clone(), false, scope)
+        .unwrap();
+    exchange([&low, &high]).await;
+
+    listen(&high, 1, entity(2), &endpoint).unwrap();
+    assert_eq!(exchange([&low, &high]).await, [vec![], vec![]]);
+    assert!(is_routed(&routes, entity(2), &endpoint).await);
+}
+
+#[tokio::test]
+async fn a_host_shares_its_address_only_with_binds_that_set_so_reuseport_as_well() {
+    let routes = LocalRouteTableSync::default();
+    let (low, high) = (host(1, &routes), host(2, &routes));
+    let (endpoint, scope) = (tcp("127.0.0.1", 8080), LoopbackScope::MeshShared);
+    low.bind_and_listen_tcp(1, entity(1), endpoint.clone(), true, scope)
+        .unwrap();
+    exchange([&low, &high]).await;
+
+    assert!(matches!(
+        listen(&high, 1, entity(2), &endpoint),
+        Err(FabricError::AddrInUse(_))
+    ));
+    high.bind_and_listen_tcp(2, entity(2), endpoint.clone(), true, scope)
+        .unwrap();
+    assert_eq!(exchange([&low, &high]).await, [vec![], vec![]]);
+    for by in [entity(1), entity(2)] {
+        assert!(is_routed(&routes, by, &endpoint).await);
+    }
+}
+
 /// Route table that cannot be reached until `up`, and that nobody may ask for a reservation.
 #[derive(Debug, Clone, Default)]
 struct Unreachable {
