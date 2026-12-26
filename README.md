@@ -13,7 +13,7 @@ Public, independently published pure-Rust component repository for **[Fabric](ht
 
 | Part | What it does | Needs |
 |---|---|---|
-| `SockbridgeController` | Registers the listeners of a host, replicates them and decides who holds an address | Any platform |
+| `SockbridgeController` | Registers the listeners of a host and decides who holds an address. A bind answers from local state; the caller runs `replicate()` while `needs_replication()` is true, and on a timer to learn what other hosts bound | Any platform |
 | `LoopbackBridge` | Runs in the init process of a guest: listens at loopback addresses and relays each connection through a `PeerDialer` | Any platform |
 | `bpf_loader::SockbridgeBpf` | Loads and attaches the eBPF programs | Linux, feature `loader` |
 

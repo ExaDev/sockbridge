@@ -109,11 +109,12 @@ fn host_id(id: u8) -> HostId {
     HostId([!id; 32])
 }
 
-fn controller(id: u8) -> SockbridgeController<LocalRouteTableSync> {
+fn controller(id: u8, routes: &LocalRouteTableSync) -> SockbridgeController<LocalRouteTableSync> {
     SockbridgeController::new(
+        [5; 16],
         host_id(id),
         MemberId([id; 32]),
-        LocalRouteTableSync::default(),
+        routes.clone(),
         BindEnforcementMode::BpfLsmSocketBind,
     )
 }
@@ -127,7 +128,7 @@ fn ip(protocol: &str, ip: &str, port: u16, v6only: bool) -> EndpointTuple {
     }
 }
 
-async fn listen(
+fn listen(
     on: &SockbridgeController<LocalRouteTableSync>,
     entity: u8,
     endpoint: EndpointTuple,
@@ -140,25 +141,26 @@ async fn listen(
         false,
         scope,
     )
-    .await
     .unwrap();
 }
 
 #[tokio::test]
 async fn a_remote_listener_is_found_behind_the_mesh_address_of_its_entity() {
-    let (here, there) = (controller(1), controller(2));
+    let routes = LocalRouteTableSync::default();
+    let (here, there) = (controller(1, &routes), controller(2, &routes));
     let mesh = Mesh {
         wakes_on: host_id(3),
     };
     let shared = LoopbackScope::MeshShared;
-    listen(&here, 0x10, ip("tcp", "127.0.0.1", 80, false), shared).await;
-    listen(&there, 0x20, ip("tcp", "127.0.0.1", 81, false), shared).await;
+    listen(&here, 0x10, ip("tcp", "127.0.0.1", 80, false), shared);
+    listen(&there, 0x20, ip("tcp", "127.0.0.1", 81, false), shared);
     let isolated = ip("tcp", "127.0.0.1", 82, false);
-    listen(&there, 0x21, isolated, LoopbackScope::Isolated).await;
+    listen(&there, 0x21, isolated, LoopbackScope::Isolated);
     // Contested by both, so it belongs to the lower member, which is this host.
-    listen(&here, 0x11, ip("tcp", "127.0.0.1", 83, false), shared).await;
-    listen(&there, 0x22, ip("tcp", "127.0.0.1", 83, false), shared).await;
-    here.merge_replica(&there.crdt_snapshot()).await.unwrap();
+    listen(&here, 0x11, ip("tcp", "127.0.0.1", 83, false), shared);
+    listen(&there, 0x22, ip("tcp", "127.0.0.1", 83, false), shared);
+    there.replicate().await.unwrap();
+    here.replicate().await.unwrap();
 
     let found = here.remote_listeners(&mesh, FABRIC).unwrap();
     let [remote] = &found[..] else {
@@ -190,9 +192,11 @@ async fn a_remote_listener_appears_at_the_loopback_addresses_it_covers() {
         (ip("tcp", "192.0.2.1", 80, false), vec![]),
         (ip("udp", "127.0.0.1", 80, false), vec![]),
     ] {
-        let (here, there) = (controller(1), controller(2));
-        listen(&there, 0x20, endpoint.clone(), LoopbackScope::MeshShared).await;
-        here.merge_replica(&there.crdt_snapshot()).await.unwrap();
+        let routes = LocalRouteTableSync::default();
+        let (here, there) = (controller(1, &routes), controller(2, &routes));
+        listen(&there, 0x20, endpoint.clone(), LoopbackScope::MeshShared);
+        there.replicate().await.unwrap();
+        here.replicate().await.unwrap();
         let found = here.remote_listeners(&mesh, FABRIC).unwrap();
         let expected: Vec<SocketAddr> = expected.iter().map(|addr| addr.parse().unwrap()).collect();
         assert_eq!(found[0].loopback_addrs(), expected, "{endpoint:?}");

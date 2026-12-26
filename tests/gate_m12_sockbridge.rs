@@ -398,6 +398,7 @@ mod unix_tests {
         );
 
         let ctrl = SockbridgeController::new(
+            [5; 16],
             host(7),
             MemberId([7; 32]),
             LocalRouteTableSync::default(),
@@ -405,12 +406,11 @@ mod unix_tests {
         );
         assert_eq!(
             plan.bind_and_register(&ctrl, 77, entity(0x42), LoopbackScope::MeshShared)
-                .await
                 .unwrap(),
             0,
             "a bound stream socket refuses connections until it listens"
         );
-        assert_eq!(ctrl.listen_unix_socket(77).await.unwrap(), 1);
+        assert_eq!(ctrl.listen_unix_socket(77).unwrap(), 1);
         let rewritten = ctrl.rewrite_unix_connect_path("/tmp/wayland-0");
         assert_eq!(rewritten, bridge_sock.to_str().unwrap());
 
@@ -426,8 +426,7 @@ mod unix_tests {
                     scope: LoopbackScope::MeshShared,
                 },
                 None,
-            )
-            .await,
+            ),
             Err(FabricError::AddrInUse(_))
         ));
 

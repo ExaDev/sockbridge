@@ -3,8 +3,8 @@
 use opentelemetry::trace::{Span as _, Status, Tracer as _};
 use opentelemetry::{global, KeyValue};
 
-use crate::crdt::{BindConflict, BoundListener};
 use crate::ebpf_model::SockStorageTracker;
+use crate::listeners::{BindConflict, BoundListener};
 
 const SCOPE: &str = "sockbridge";
 

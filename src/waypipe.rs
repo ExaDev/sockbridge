@@ -228,25 +228,23 @@ impl WaypipePlan {
     }
 
     /// Reserves the guest `AF_UNIX` name for a stream socket bound as `sock_cookie` and registers the `waypipe` redirect in `controller`. The socket is published once [`SockbridgeController::listen_unix_socket`] sees it listen.
-    pub async fn bind_and_register<S: RouteTableSync>(
+    pub fn bind_and_register<S: RouteTableSync>(
         &self,
         controller: &SockbridgeController<S>,
         sock_cookie: u64,
         entity_id: EntityId,
         scope: LoopbackScope,
     ) -> FabricResult<u32> {
-        controller
-            .bind_unix_socket(
-                UnixBind {
-                    sock_cookie,
-                    entity_id,
-                    sun_path: &self.guest_sun_path,
-                    abstract_ns: self.abstract_ns,
-                    kind: UnixSocketKind::Stream,
-                    scope,
-                },
-                Some(&self.bridge_sun_path),
-            )
-            .await
+        controller.bind_unix_socket(
+            UnixBind {
+                sock_cookie,
+                entity_id,
+                sun_path: &self.guest_sun_path,
+                abstract_ns: self.abstract_ns,
+                kind: UnixSocketKind::Stream,
+                scope,
+            },
+            Some(&self.bridge_sun_path),
+        )
     }
 }
