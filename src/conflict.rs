@@ -10,7 +10,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use fabric_schema::identity::EntityId;
 use fabric_traits::{EndpointTuple, FabricError, FabricResult, LoopbackScope};
 use serde::{Deserialize, Serialize};
-use sockbridge_common::BoundAddr;
 use thiserror::Error;
 
 /// Enforcement backend used for cross-container/local port conflict exclusion (`-EADDRINUSE`).
@@ -232,45 +231,57 @@ impl BindConflictEnforcer {
     }
 }
 
-/// Whether two endpoints cannot be bound at once, by the rule `sb_socket_bind` applies ([`BoundAddr::conflicts_with`]).
-pub(crate) fn endpoints_conflict(
+/// Whether two endpoints cannot be bound at once: they overlap and do not both set `SO_REUSEPORT`, which means nothing on an `AF_UNIX` socket.
+fn endpoints_conflict(
     (a, a_reuseport): (&EndpointTuple, bool),
     (b, b_reuseport): (&EndpointTuple, bool),
 ) -> bool {
-    match (a, b) {
-        (
-            EndpointTuple::Unix {
-                sun_path: p1,
-                abstract_ns: a1,
-            },
-            EndpointTuple::Unix {
-                sun_path: p2,
-                abstract_ns: a2,
-            },
-        ) => p1 == p2 && a1 == a2,
-        (
-            EndpointTuple::Ip {
-                ip: ip1,
-                port: port1,
-                protocol: proto1,
-                v6only: v6_1,
-            },
-            EndpointTuple::Ip {
-                ip: ip2,
-                port: port2,
-                protocol: proto2,
-                v6only: v6_2,
-            },
-        ) => {
-            if port1 != port2 || proto1 != proto2 {
-                return false;
+    let shared = a_reuseport && b_reuseport && matches!(a, EndpointTuple::Ip { .. });
+    !shared && a.overlaps(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sockbridge_common::BoundAddr;
+
+    /// The kernel refuses a bind by [`BoundAddr::conflicts_with`], and the replicas of a session settle one by [`EndpointTuple::overlaps`].
+    #[test]
+    fn userspace_and_the_kernel_agree_on_which_binds_conflict() {
+        let addrs = [
+            "0.0.0.0",
+            "127.0.0.1",
+            "127.0.0.2",
+            "::",
+            "::1",
+            "::2",
+            "::ffff:0.0.0.0",
+            "::ffff:127.0.0.1",
+        ];
+        let binds: Vec<(IpAddr, bool, bool)> = addrs
+            .iter()
+            .flat_map(|addr| {
+                [false, true].into_iter().flat_map(move |v6only| {
+                    [false, true].map(|reuseport| (addr.parse().unwrap(), v6only, reuseport))
+                })
+            })
+            .collect();
+        for a in &binds {
+            for b in &binds {
+                let kernel =
+                    BoundAddr::new(a.0, a.1, a.2).conflicts_with(&BoundAddr::new(b.0, b.1, b.2));
+                let [first, second] = [a, b].map(|(ip, v6only, _)| EndpointTuple::Ip {
+                    ip: *ip,
+                    port: 80,
+                    protocol: "tcp".into(),
+                    v6only: *v6only,
+                });
+                assert_eq!(
+                    endpoints_conflict((&first, a.2), (&second, b.2)),
+                    kernel,
+                    "{a:?} {b:?}"
+                );
             }
-            BoundAddr::new(*ip1, *v6_1, a_reuseport).conflicts_with(&BoundAddr::new(
-                *ip2,
-                *v6_2,
-                b_reuseport,
-            ))
         }
-        _ => false,
     }
 }

@@ -30,12 +30,14 @@ async fn a_conflict_is_counted_and_described_once() {
         protocol: "tcp".into(),
         v6only: false,
     };
+    let routes = LocalRouteTableSync::default();
     let hosts = [1, 2].map(|id| {
         SockbridgeController::new(
+            [5; 16],
             // In the reverse order of the member ids, so that a mix-up of the two shows.
             HostId([!id; 32]),
             MemberId([id; 32]),
-            LocalRouteTableSync::default(),
+            routes.clone(),
             BindEnforcementMode::BpfLsmSocketBind,
         )
     });
@@ -47,13 +49,13 @@ async fn a_conflict_is_counted_and_described_once() {
             false,
             LoopbackScope::MeshShared,
         )
-        .await
         .unwrap();
     }
     let [low, high] = &hosts;
-    // The second merge finds nothing new.
+    // The second exchange finds nothing new.
+    high.replicate().await.unwrap();
     for _ in 0..2 {
-        low.merge_replica(&high.crdt_snapshot()).await.unwrap();
+        low.replicate().await.unwrap();
     }
 
     let finished = spans.get_finished_spans().unwrap();

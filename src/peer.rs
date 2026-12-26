@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use fabric_schema::identity::FabricId;
 use fabric_traits::{EndpointTuple, FabricResult, LoopbackScope, RouteTableSync, WgVipController};
 
-use crate::crdt::BoundListener;
+use crate::listeners::BoundListener;
 use crate::SockbridgeController;
 
 /// A listener on another host that receives the connections made to its address in this session.
@@ -80,17 +80,18 @@ impl<S: RouteTableSync> SockbridgeController<S> {
         vips: &V,
         fabric_id: FabricId,
     ) -> FabricResult<Vec<RemoteListener>> {
-        let crdt = self.lock_crdt()?;
-        Ok(crdt
-            .converge()
+        let listeners = self.lock_listeners()?;
+        Ok(listeners
+            .replica()
+            .routes()
             .routed
             .into_iter()
             .filter(|record| {
                 record.member_id != self.member_id
-                    && record.state.loopback_scope == LoopbackScope::MeshShared
+                    && record.loopback_scope == LoopbackScope::MeshShared
             })
             .map(|record| RemoteListener {
-                wg_vip: vips.allocate_vip(fabric_id, record.state.entity_id),
+                wg_vip: vips.allocate_vip(fabric_id, record.entity_id),
                 listener: record.into(),
             })
             .collect())
